@@ -1,0 +1,31 @@
+{
+  "name": "59_conv_standard_3d_asymmetric_input_square_kernel",
+  "op_type": "conv2d",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        16,
+        3,
+        256,
+        256,
+        10
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        16,
+        3,
+        256,
+        256,
+        10
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.conv3d(x, torch.randn([64, 3, 3, 3, 1]), torch.zeros(64), stride=1, padding=0, dilation=1, groups=1)"
+}

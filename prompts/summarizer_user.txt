@@ -1,0 +1,22 @@
+# Slow kernel
+```
+{slow_kernel}
+```
+
+# Slow kernel profile
+```
+{slow_profile}
+```
+
+# Fast kernel
+```
+{fast_kernel}
+```
+
+# Fast kernel profile
+```
+{fast_profile}
+```
+
+# Speedup
+{speedup}

@@ -1,0 +1,31 @@
+{
+  "name": "12_matmul_with_diagonal_matrices",
+  "op_type": "elementwise",
+  "inputs": [
+    {
+      "name": "A",
+      "shape": [
+        4096
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "B",
+      "shape": [
+        4096,
+        4096
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        4096
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(A, B):\n    return A.unsqueeze(1) * B"
+}

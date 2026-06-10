@@ -1,0 +1,35 @@
+{
+  "name": "99_tripletmarginloss",
+  "op_type": "elementwise",
+  "inputs": [
+    {
+      "name": "anchor",
+      "shape": null,
+      "dtype": "float32"
+    },
+    {
+      "name": "positive",
+      "shape": [
+        32768,
+        8192
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "negative",
+      "shape": [
+        32768,
+        8192
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(anchor, positive, negative):\n    return loss_fn(anchor, positive, negative)"
+}

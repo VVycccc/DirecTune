@@ -1,0 +1,49 @@
+{
+  "name": "97_scaleddotproductattention",
+  "op_type": "attention",
+  "inputs": [
+    {
+      "name": "Q",
+      "shape": [
+        32,
+        32,
+        512,
+        1024
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "K",
+      "shape": [
+        32,
+        32,
+        512,
+        1024
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "V",
+      "shape": [
+        32,
+        32,
+        512,
+        1024
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        32,
+        32,
+        512,
+        1024
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(Q, K, V):\n    out = torch.nn.functional.scaled_dot_product_attention(Q, K, V)\n    return out"
+}

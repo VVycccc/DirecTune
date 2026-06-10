@@ -1,0 +1,29 @@
+{
+  "name": "86_conv_depthwise_separable_2d",
+  "op_type": "conv2d",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        16,
+        64,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        16,
+        64,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.conv2d(x, torch.randn([64, 1, 3]), torch.zeros(64), stride=1, padding=1, dilation=1, groups=64)\n    return torch.nn.functional.conv2d(x, torch.randn([128, 64, 1]), torch.zeros(128), stride=1, padding=0, dilation=1, groups=1)"
+}

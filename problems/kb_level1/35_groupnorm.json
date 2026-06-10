@@ -1,0 +1,29 @@
+{
+  "name": "35_groupnorm",
+  "op_type": "normalization",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        112,
+        64,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        112,
+        64,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.group_norm(x, 8, torch.ones(8), torch.zeros(8), eps=1e-5)"
+}

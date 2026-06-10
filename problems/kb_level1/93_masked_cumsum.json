@@ -1,0 +1,30 @@
+{
+  "name": "93_masked_cumsum",
+  "op_type": "scan",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        32768,
+        32768
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "mask",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        32768,
+        32768
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x, mask):\n    return torch.cumsum(x * mask, dim=1)"
+}

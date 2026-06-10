@@ -1,0 +1,29 @@
+{
+  "name": "83_conv_depthwise_2d_square_input_asymmetric_kernel",
+  "op_type": "conv2d",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        64,
+        8,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        64,
+        8,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.conv2d(x, torch.randn([8, 1, 3, 1]), torch.zeros(8), stride=1, padding=0, dilation=1, groups=8)"
+}

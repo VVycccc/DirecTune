@@ -1,0 +1,27 @@
+{
+  "name": "74_conv_transposed_1d_dilated",
+  "op_type": "conv2d",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        32,
+        32,
+        131072
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        32,
+        32,
+        131072
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.conv_transpose1d(x, torch.randn([32, 64, 5]), torch.zeros(64), stride=1, padding=0, dilation=3, groups=1)"
+}

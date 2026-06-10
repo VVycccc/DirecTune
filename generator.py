@@ -1,0 +1,614 @@
+"""Multi-worker parallel kernel generation with refinement loop.
+
+Two modes:
+  - v1 (gen_mode="v1"): single LLM call + refinement (original)
+  - v2 (gen_mode="v2", default): Designer → Coder → Conductor (AKG-inspired)
+
+Borrowed and adapted from KernelAgent and AKG patterns.
+"""
+
+import asyncio
+import json
+import re
+from pathlib import Path
+
+import torch
+from openai import AsyncOpenAI
+
+from triton_backend import (
+    Problem,
+    ValidationResult,
+    _normalize_shape,
+    anti_pytorch_check,
+    compile_triton,
+    run_isolated_validation,
+    validate_problem_shapes,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _read(path: str) -> str:
+    with open(path) as f:
+        return f.read()
+
+
+def _extract_code(text: str) -> str | None:
+    m = re.search(r"```(?:python)?\s*(.*?)```", text, re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+def _render(template: str, **kwargs) -> str:
+    result = template
+    for key, value in kwargs.items():
+        result = result.replace("{" + key + "}", str(value))
+    return result
+
+
+def _extract_expanded_reference(problem: Problem) -> str:
+    marker = "# --- EXPANDED REFERENCE ---"
+    source = problem.reference
+    idx = source.find(marker)
+    if idx != -1:
+        return source[idx + len(marker):].strip()
+    return source
+
+
+def _validation_error_report(stage: str, validation: ValidationResult) -> str:
+    payload = {
+        "stage": stage,
+        "failure_kind": validation.failure_kind,
+        "details": validation.details,
+        "stdout_tail": (validation.stdout or "")[-1200:],
+        "stderr_tail": (validation.stderr or "")[-1200:],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _extract_ops_from_plan(plan: str) -> list[str]:
+    """Extract operation names from a dispatch plan or optimization plan."""
+    ops = []
+    for pat in [
+        r'\b(matmul|linear|gemm|conv|relu|gelu|sigmoid|tanh|mish|leaky_relu|softmax|sum|mean|max|mul|add|div|sub|clamp|group_norm|batch_norm|layer_norm|max_pool|avg_pool|swish)\b'
+    ]:
+        found = re.findall(pat, plan, re.IGNORECASE)
+        ops.extend(f.lower() for f in found)
+    return list(dict.fromkeys(ops))
+
+
+async def _chat(client, model, system, user, temperature=0.7, max_tokens=20000):
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": user})
+    for attempt in range(5):
+        try:
+            resp = await client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=600,
+            )
+            return resp.choices[0].message.content
+        except Exception:
+            if attempt == 4:
+                return None
+            await asyncio.sleep(2 ** attempt)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# v2: Designer → Coder → Conductor (AKG-inspired)
+# ---------------------------------------------------------------------------
+
+async def _worker_v2(
+    worker_id: int,
+    designer_system: str,
+    designer_user: str,
+    coder_system: str,
+    coder_user_template: str,
+    conductor_template: str,
+    problem: Problem,
+    model_cfg: dict,
+    success_event: asyncio.Event,
+    max_refinements: int,
+    temperature: float,
+    rag_store=None,
+    ops_hint: list[str] | None = None,
+    weights: dict | None = None,
+) -> dict | None:
+    """AKG-inspired worker: Designer → Coder → (Conductor → Coder)* refinement."""
+    client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
+    reference_source = _extract_expanded_reference(problem)
+    model = model_cfg["model"]
+
+    # ---- Step 1: Designer → algorithm sketch ----
+    sketch = await _chat(client, model, designer_system, designer_user, temperature)
+    if sketch is None:
+        print(f"  [W{worker_id}] Designer LLM call failed")
+        return None
+    print(f"  [W{worker_id}] Designer sketch: {len(sketch)} chars")
+
+    # ---- Step 2: RAG retrieval ----
+    rag_text = "(无相似实现)"
+    if rag_store is not None and ops_hint:
+        try:
+            results = rag_store.query(ops=ops_hint, topk=3)
+            rag_text = rag_store.format_for_prompt(results)
+            if results:
+                print(f"  [W{worker_id}] RAG: {len(results)} similar implementations found")
+        except Exception as e:
+            print(f"  [W{worker_id}] RAG query failed: {e}")
+
+    # ---- Step 3: Coder → Triton code ----
+    coder_user = _render(
+        coder_user_template,
+        sketch=sketch,
+        rag_examples=rag_text,
+        kernel_code=baseline_code_fallback(problem),
+    )
+    code = await _chat(client, model, coder_system, coder_user, temperature)
+    if code is None:
+        return None
+    code = _extract_code(code)
+    if code is None:
+        return None
+
+    # ---- Step 4: Validate + Conductor-guided refinement ----
+    for rnd in range(max_refinements + 1):
+        if success_event.is_set():
+            return None
+
+        # Anti-PyTorch check
+        violation = anti_pytorch_check(code)
+        if violation:
+            if rnd >= max_refinements:
+                return None
+            error_text = f"[anti_pytorch_check] {violation}"
+            conductor_user = _render(
+                conductor_template, sketch=sketch, code=code,
+                error=error_text,
+            )
+            diagnosis = await _chat(client, model, "", conductor_user, temperature=0.3)
+            if diagnosis is None:
+                return None
+            coder_refine_user = _render(
+                coder_user_template,
+                sketch=sketch,
+                rag_examples=rag_text,
+                kernel_code=baseline_code_fallback(problem),
+            )
+            coder_refine_user += f"\n\n# 上次失败诊断与修正建议\n{diagnosis}"
+            new_code = await _chat(client, model, coder_system, coder_refine_user, temperature=0.3)
+            if new_code:
+                extracted = _extract_code(new_code)
+                if extracted:
+                    code = extracted
+            continue
+
+        # Compile
+        fn, err = compile_triton(code)
+        if fn is None:
+            if rnd >= max_refinements:
+                return None
+            conductor_user = _render(
+                conductor_template, sketch=sketch, code=code,
+                error=f"[compile_error] {err}",
+            )
+            diagnosis = await _chat(client, model, "", conductor_user, temperature=0.3)
+            if diagnosis is None:
+                return None
+            coder_refine_user = _render(
+                coder_user_template,
+                sketch=sketch,
+                rag_examples=rag_text,
+                kernel_code=baseline_code_fallback(problem),
+            )
+            coder_refine_user += f"\n\n# 上次失败诊断与修正建议\n{diagnosis}"
+            new_code = await _chat(client, model, coder_system, coder_refine_user, temperature=0.3)
+            if new_code:
+                extracted = _extract_code(new_code)
+                if extracted:
+                    code = extracted
+            continue
+
+        # Validate
+        validation = run_isolated_validation(
+            kernel_source=code,
+            reference_source=reference_source,
+            problem=problem,
+            rel_tol=1e-2 if ("nn.Module" in problem.reference or "Model(" in problem.reference) else 1e-3,
+            abs_tol=1e-5,
+            timeout_seconds=120,
+            device="cuda",
+            weights=weights,
+        )
+        if not validation.success:
+            fail_msg = str(validation.details.get('message') or validation.stderr or validation.stdout)[:200]
+            print(f"  [W{worker_id} r{rnd}] validation fail ({validation.failure_kind}): {fail_msg}")
+            if rnd >= max_refinements:
+                return None
+            conductor_user = _render(
+                conductor_template, sketch=sketch, code=code,
+                error=_validation_error_report("validation", validation),
+            )
+            diagnosis = await _chat(client, model, "", conductor_user, temperature=0.3)
+            if diagnosis is None:
+                return None
+            coder_refine_user = _render(
+                coder_user_template,
+                sketch=sketch,
+                rag_examples=rag_text,
+                kernel_code=baseline_code_fallback(problem),
+            )
+            coder_refine_user += f"\n\n# 上次失败诊断与修正建议\n{diagnosis}"
+            new_code = await _chat(client, model, coder_system, coder_refine_user, temperature=0.3)
+            if new_code:
+                extracted = _extract_code(new_code)
+                if extracted:
+                    code = extracted
+            continue
+
+        # Success — benchmark
+        success_event.set()
+
+        try:
+            inputs = []
+            for spec in problem.inputs:
+                shape, err = _normalize_shape(spec.get("shape"))
+                if err:
+                    print(f"  [W{worker_id}] Benchmark skipped: invalid shape {err}")
+                    lat = None
+                    break
+                dtype = getattr(torch, spec["dtype"])
+                if shape is None:
+                    t = torch.randn((), dtype=dtype, device="cuda")
+                else:
+                    t = torch.randn(*shape, dtype=dtype, device="cuda")
+                inputs.append(t)
+            else:
+                from triton_backend import benchmark
+                lat = benchmark(fn, *inputs)
+        except Exception:
+            lat = None
+        finally:
+            torch.cuda.empty_cache()
+
+        # Store successful code in RAG
+        if rag_store is not None and code and lat:
+            try:
+                rag_store.add(
+                    code=code, op_type=problem.name,
+                    ops=ops_hint or [],
+                    shapes=[inp.get("shape") for inp in problem.inputs],
+                    latency_ms=lat,
+                )
+            except Exception:
+                pass
+
+        return {
+            "worker_id": worker_id,
+            "code": code,
+            "latency_ms": lat,
+            "refinement_rounds": rnd,
+            "sketch": sketch,
+        }
+
+    return None
+
+
+def baseline_code_fallback(problem: Problem) -> str:
+    """Return the reference source for prompt injection.
+
+    For Level 2+ problems the expanded reference contains weight-loading
+    boilerplate (``_weights_path``, ``_init_weights``) that the generated
+    kernel needs to replicate.  We keep it so the Coder sees the pattern.
+    """
+    return problem.reference.strip()
+
+
+# ---------------------------------------------------------------------------
+# v1: original single-step generator (kept as fallback)
+# ---------------------------------------------------------------------------
+
+async def _worker(
+    worker_id: int,
+    executor_system: str,
+    executor_user: str,
+    refinement_template: str,
+    problem: Problem,
+    model_cfg: dict,
+    success_event: asyncio.Event,
+    max_refinements: int,
+    temperature: float,
+    weights: dict | None = None,
+) -> dict | None:
+    """One worker: generate Triton, validate in subprocess, refine on failure."""
+    client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
+    reference_source = _extract_expanded_reference(problem)
+
+    code = await _chat(client, model_cfg["model"], executor_system, executor_user, temperature)
+    if code is None:
+        return None
+    code = _extract_code(code)
+    if code is None:
+        return None
+
+    for rnd in range(max_refinements + 1):
+        if success_event.is_set():
+            return None
+
+        violation = anti_pytorch_check(code)
+        if violation:
+            if rnd >= max_refinements:
+                return None
+            refine_user = _render(
+                refinement_template,
+                error=_validation_error_report(
+                    "anti_pytorch_check",
+                    type("V", (), {
+                        "failure_kind": "anti_cheat",
+                        "details": {"message": violation},
+                        "stdout": "",
+                        "stderr": violation,
+                    })(),
+                ),
+                code=code,
+            )
+            new_code = await _chat(client, model_cfg["model"], "", refine_user, temperature=0.3)
+            if new_code:
+                extracted = _extract_code(new_code)
+                if extracted:
+                    code = extracted
+            continue
+
+        fn, err = compile_triton(code)
+        if fn is None:
+            if rnd >= max_refinements:
+                return None
+            refine_user = _render(
+                refinement_template,
+                error=json.dumps(
+                    {
+                        "stage": "compile",
+                        "failure_kind": "compile_error",
+                        "details": {"message": err},
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                code=code,
+            )
+            new_code = await _chat(client, model_cfg["model"], "", refine_user, temperature=0.3)
+            if new_code:
+                extracted = _extract_code(new_code)
+                if extracted:
+                    code = extracted
+            continue
+
+        validation = run_isolated_validation(
+            kernel_source=code,
+            reference_source=reference_source,
+            problem=problem,
+            rel_tol=1e-2 if ("nn.Module" in problem.reference or "Model(" in problem.reference) else 1e-3,
+            abs_tol=1e-5,
+            timeout_seconds=120,
+            device="cuda",
+            weights=weights,
+        )
+        if not validation.success:
+            print(f"  [W{worker_id} r{rnd}] validation fail ({validation.failure_kind}): {str(validation.details.get('message') or validation.stderr or validation.stdout)[:120]}")
+            if rnd >= max_refinements:
+                return None
+            refine_user = _render(
+                refinement_template,
+                error=_validation_error_report("validation", validation),
+                code=code,
+            )
+            new_code = await _chat(client, model_cfg["model"], "", refine_user, temperature=0.3)
+            if new_code:
+                extracted = _extract_code(new_code)
+                if extracted:
+                    code = extracted
+            continue
+
+        success_event.set()
+
+        try:
+            inputs = []
+            for spec in problem.inputs:
+                shape, err = _normalize_shape(spec.get("shape"))
+                if err:
+                    print(f"  [W{worker_id}] Benchmark skipped: invalid shape {err}")
+                    lat = None
+                    break
+                dtype = getattr(torch, spec["dtype"])
+                if shape is None:
+                    t = torch.randn((), dtype=dtype, device="cuda")
+                else:
+                    t = torch.randn(*shape, dtype=dtype, device="cuda")
+                inputs.append(t)
+            else:
+                from triton_backend import benchmark
+                lat = benchmark(fn, *inputs)
+        except Exception:
+            lat = None
+        finally:
+            torch.cuda.empty_cache()
+
+        return {
+            "worker_id": worker_id,
+            "code": code,
+            "latency_ms": lat,
+            "refinement_rounds": rnd,
+        }
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+async def generate_kernel(
+    problem: Problem,
+    baseline_code: str,
+    optimization_plan: str,
+    config: dict,
+    weights: dict | None = None,
+) -> dict | None:
+    """Generate a verified Triton kernel via multi-worker competition.
+
+    Supports two modes controlled by ``config["gen_mode"]``:
+
+    - ``"v1"``: original single-step LLM call + refinement
+    - ``"v2"`` (default): AKG-inspired Designer → Coder → Conductor flow with RAG
+
+    If *weights* is provided, it is passed through to the validation subprocess
+    so the reference function can receive ``weights=...`` as a keyword argument.
+    """
+    ok, shape_err = validate_problem_shapes(problem)
+    if not ok:
+        print(f"[Generator] Invalid problem shapes: {shape_err}")
+        return None
+
+    gen_mode = config.get("gen_mode", "v2")
+    prompt_dir = Path(config["prompt_dir"])
+    model_cfg = config.get("model_frontend", config["model"])
+    num_workers = config.get("gen_workers", 1)
+    max_refinements = config.get("gen_refinement_rounds", 4)
+    temperature = config.get("gen_temperature", 0.7)
+
+    if gen_mode == "v1":
+        return await _generate_kernel_v1(
+            problem, baseline_code, optimization_plan, config,
+            prompt_dir, model_cfg, num_workers, max_refinements, temperature,
+            weights=weights,
+        )
+    else:
+        return await _generate_kernel_v2(
+            problem, baseline_code, optimization_plan, config,
+            prompt_dir, model_cfg, num_workers, max_refinements, temperature,
+            weights=weights,
+        )
+
+
+async def _generate_kernel_v1(
+    problem, baseline_code, optimization_plan, config,
+    prompt_dir, model_cfg, num_workers, max_refinements, temperature,
+    weights: dict | None = None,
+) -> dict | None:
+    """Original single-step generation path."""
+    executor_system = _read(str(prompt_dir / "executor_system.txt"))
+    if "{triton_api_ref}" in executor_system:
+        ref_path = prompt_dir / "triton_api_reference.md"
+        if ref_path.exists():
+            executor_system = executor_system.replace("{triton_api_ref}", _read(str(ref_path)))
+
+    executor_user_template = _read(str(prompt_dir / "executor_user.txt"))
+    refinement_template = _read(str(prompt_dir / "refinement.txt"))
+
+    lines = [f"Name: {problem.name}"]
+    lines.append("\nInputs:")
+    for inp in problem.inputs:
+        shape_str = "scalar" if inp["shape"] is None else f"[{', '.join(map(str, inp['shape']))}]"
+        lines.append(f"  {inp['name']}: {shape_str} ({inp['dtype']})")
+    lines.append("\nOutputs:")
+    for out in problem.outputs:
+        shape_str = "scalar" if out["shape"] is None else f"[{', '.join(map(str, out['shape']))}]"
+        lines.append(f"  {out['name']}: {shape_str} ({out['dtype']})")
+    lines.append(f"\nReference Implementation:\n{problem.reference}")
+    problem_str = "\n".join(lines)
+    executor_user = _render(
+        executor_user_template,
+        problem_code=problem_str,
+        kernel_code=baseline_code,
+        optimization_plan=optimization_plan,
+    )
+
+    success_event = asyncio.Event()
+    tasks = [
+        _worker(i, executor_system, executor_user, refinement_template,
+                problem, model_cfg, success_event, max_refinements, temperature,
+                weights=weights)
+        for i in range(num_workers)
+    ]
+    results = await asyncio.gather(*tasks)
+    for r in results:
+        if r is not None:
+            print(f"[Generator] Worker {r['worker_id']} won in {r['refinement_rounds']} refinement rounds, latency={r['latency_ms']}")
+            return r
+    print("[Generator] All workers failed")
+    return None
+
+
+async def _generate_kernel_v2(
+    problem, baseline_code, optimization_plan, config,
+    prompt_dir, model_cfg, num_workers, max_refinements, temperature,
+    weights: dict | None = None,
+) -> dict | None:
+    """AKG-inspired Designer → Coder → Conductor path with RAG."""
+
+    # Load prompts
+    designer_system = _read(str(prompt_dir / "designer_system.txt"))
+    designer_user_template = _read(str(prompt_dir / "designer_user.txt"))
+    coder_system = _read(str(prompt_dir / "coder_system.txt"))
+    if "{triton_api_ref}" in coder_system:
+        ref_path = prompt_dir / "triton_api_reference.md"
+        if ref_path.exists():
+            coder_system = coder_system.replace("{triton_api_ref}", _read(str(ref_path)))
+    coder_user_template = _read(str(prompt_dir / "coder_user.txt"))
+    conductor_template = _read(str(prompt_dir / "conductor_diagnose.txt"))
+
+    # RAG store
+    rag_store = None
+    rag_path = config.get("rag_store_path", "output/rag_store.json")
+    try:
+        from rag_store import RagStore
+        rag_store = RagStore(rag_path)
+        # Auto-import from existing outputs on first use
+        if not rag_store.entries:
+            imported = rag_store.import_from_output(config.get("output_dir", "output"))
+            if imported:
+                print(f"[Generator] RAG: imported {imported} kernels from output/")
+    except Exception as e:
+        print(f"[Generator] RAG init skipped: {e}")
+
+    # Extract operation hints from plan for RAG query
+    ops_hint = _extract_ops_from_plan(optimization_plan)
+
+    # Build Designer user prompt
+    designer_user = _render(
+        designer_user_template,
+        optimization_plan=optimization_plan,
+        kernel_code=baseline_code,
+        rag_examples=rag_store.format_for_prompt(
+            rag_store.query(ops=ops_hint, topk=3) if rag_store else []
+        ),
+    )
+
+    success_event = asyncio.Event()
+    tasks = [
+        _worker_v2(
+            i, designer_system, designer_user,
+            coder_system, coder_user_template, conductor_template,
+            problem, model_cfg, success_event,
+            max_refinements, temperature,
+            rag_store, ops_hint,
+            weights=weights,
+        )
+        for i in range(num_workers)
+    ]
+    results = await asyncio.gather(*tasks)
+    for r in results:
+        if r is not None:
+            print(f"[Generator v2] Worker {r['worker_id']} won in {r['refinement_rounds']} refinement rounds, latency={r['latency_ms']}")
+            return r
+    print("[Generator v2] All workers failed")
+    return None

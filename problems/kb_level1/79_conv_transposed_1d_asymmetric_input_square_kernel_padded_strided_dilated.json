@@ -1,0 +1,27 @@
+{
+  "name": "79_conv_transposed_1d_asymmetric_input_square_kernel_padded_strided_dilated",
+  "op_type": "conv2d",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        16,
+        32,
+        131072
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        16,
+        32,
+        131072
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.conv_transpose1d(x, torch.randn([32, 64, 3]), torch.zeros(64), stride=2, padding=1, dilation=2, groups=1)"
+}

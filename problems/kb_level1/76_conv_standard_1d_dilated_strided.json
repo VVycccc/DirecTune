@@ -1,0 +1,27 @@
+{
+  "name": "76_conv_standard_1d_dilated_strided",
+  "op_type": "conv2d",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        64,
+        64,
+        524280
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        64,
+        64,
+        524280
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.conv1d(x, torch.randn([128, 64, 3]), torch.zeros(128), stride=3, padding=0, dilation=4, groups=1)"
+}

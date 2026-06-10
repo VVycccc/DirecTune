@@ -1,0 +1,25 @@
+{
+  "name": "31_elu",
+  "op_type": "elementwise",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        4096,
+        393216
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        4096,
+        393216
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return F.elu(x, alpha=alpha)"
+}

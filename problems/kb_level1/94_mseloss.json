@@ -1,0 +1,27 @@
+{
+  "name": "94_mseloss",
+  "op_type": "reduction",
+  "inputs": [
+    {
+      "name": "predictions",
+      "shape": null,
+      "dtype": "float32"
+    },
+    {
+      "name": "targets",
+      "shape": [
+        32768,
+        32768
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(predictions, targets):\n    return torch.mean((predictions - targets) ** 2)"
+}

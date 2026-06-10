@@ -1,0 +1,29 @@
+{
+  "name": "33_batchnorm",
+  "op_type": "normalization",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        64,
+        64,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        64,
+        64,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.batch_norm(x, torch.zeros(64), torch.ones(64), torch.ones(64), torch.zeros(64), training=False, eps=1e-5)"
+}

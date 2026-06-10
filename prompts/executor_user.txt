@@ -1,0 +1,36 @@
+根据下面的优化计划，实现正确、可编译的 Triton kernel。
+
+# 问题规格
+```
+{problem_code}
+```
+
+# 基线实现（只读参考，这是你要优化的代码）
+```
+{kernel_code}
+```
+
+# 优化计划（必须实现）
+```
+{optimization_plan}
+```
+
+# 关键接口契约
+
+1. 你输出的完整 Python 文件必须定义 `def run(...):` 作为唯一入口。
+2. `run()` 必须自包含：测试时只会导入这个文件并调用 `run()`，不能依赖外部 helper 文件。
+3. `run()` 的输入输出接口必须与参考实现一致；不要额外要求传入 model、reference 输出或隐藏全局状态。
+4. 如果需要加载权重，请在文件内部自行从题目给定的 `_weights_path` 加载，并缓存到当前 device。
+5. 输出必须是最终结果，不能只返回中间张量。
+
+# 约束条件
+
+1. **默认使用 `@triton.jit`，不要用 autotune。** 除非优化计划明确要求搜索 tile 大小。如果必须用 autotune，Config 数量 **≤ 3 个**。
+
+2. **Shared memory 必须 < 99 KB。** 评估你选的 BLOCK_M/N/K 和 num_stages 组合。
+
+3. **tl.constexpr 值必须从 run() 传入**，不能在 kernel 内部从运行时 tensor 计算。
+
+4. **使用 `allow_tf32=True`** 在 tl.dot 中启用 tensor core，除非优化计划明确要求全精度。
+
+5. **只输出一个 ```python ``` 代码块**，包含所有 imports、kernel 定义和 `run` 函数。不要输出额外文字。

@@ -1,0 +1,27 @@
+{
+  "name": "53_min_reduction_over_a_dimension",
+  "op_type": "reduction",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        128,
+        4096,
+        4095
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        128,
+        4096,
+        4095
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.min(x, dim=1)[0]"
+}

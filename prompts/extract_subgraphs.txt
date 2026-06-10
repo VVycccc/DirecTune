@@ -1,0 +1,33 @@
+You are a PyTorch model analyzer. Given a PyTorch Model class with a forward() method, identify the independently fusible sub-operations.
+
+For each sub-operation, output a JSON object with:
+- id: unique string identifier
+- type: short descriptive type (e.g. "conv2d", "elementwise_fusion", "gemm_add")
+- ops: list of operation objects [{"op": "op_name", ...params}]
+- inputs: list of {"name": str, "shape": [int|str, ...], "dtype": str}
+- output: {"shape": [int|str, ...], "dtype": str}
+- weight_shapes: dict of weight_name → shape list (null if no weights)
+- reference_code: standalone Python function "def ref(x, weights=None):" that reproduces this subgraph
+
+Rules:
+1. Fuse adjacent elementwise ops (relu, add, mul, tanh, sigmoid, gelu) into one subgraph
+2. Keep Conv2d, ConvTranspose2d, Matmul as separate subgraphs with their immediate elementwise followers
+3. BatchNorm+ReLU should be one subgraph
+4. Pooling ops (MaxPool, AvgPool) are standalone subgraphs
+5. Shapes MUST use concrete integer values from the actual model instantiation (e.g., [1, 64, 224, 224]), NOT variable names like N, C, H, W. If a dimension is unknown, infer it from the forward pass context. Variable names may appear only in reference_code comments.
+6. reference_code must use only torch.nn.functional (as F) and torch operations — no nn.Module
+
+CRITICAL: Your ENTIRE response must be a single JSON array, starting with "[" and ending with "]".
+Do NOT add any explanations, markdown headers, or text before/after the JSON.
+Use double quotes for all keys and string values.
+Remove trailing commas.
+
+Example of the EXACT format expected:
+```json
+[{"id": "conv1", "type": "conv2d_relu", "ops": [{"op": "conv2d", "stride": 1, "padding": 0}], "inputs": [{"name": "x", "shape": [1, 3, 224, 224], "dtype": "float32"}], "output": {"shape": [1, 64, 224, 224], "dtype": "float32"}, "weight_shapes": {"weight": [64, 3, 3, 3], "bias": [64]}, "reference_code": "def ref(x, weights=None):\n    w, b = weights['weight'], weights.get('bias')\n    x = F.conv2d(x, w, b, stride=1, padding=0)\n    x = F.relu(x)\n    return x"}, {"id": "elem_1", "type": "elementwise_fusion", "ops": [{"op": "add", "tensor": "residual"}, {"op": "relu"}], "inputs": [{"name": "x", "shape": [1, 64, 224, 224], "dtype": "float32"}], "output": {"shape": [1, 64, 224, 224], "dtype": "float32"}, "weight_shapes": null, "reference_code": "def ref(x, weights=None):\n    residual = x\n    x = x + residual\n    x = F.relu(x)\n    return x"}]
+```
+
+## Problem code:
+```python
+{problem_code}
+```

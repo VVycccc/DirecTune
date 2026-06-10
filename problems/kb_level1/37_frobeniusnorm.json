@@ -1,0 +1,29 @@
+{
+  "name": "37_frobeniusnorm",
+  "op_type": "elementwise",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        112,
+        64,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        112,
+        64,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    norm = torch.norm(x, p='fro')\n    return x / norm"
+}

@@ -1,0 +1,86 @@
+你是一个 Triton kernel 调试专家。请按照以下**强制步骤**逐项排查失败原因。
+
+# 算法草图
+```
+{sketch}
+```
+
+# 失败的内核代码
+```python
+{code}
+```
+
+# 错误信息
+```
+{error}
+```
+
+---
+
+# 强制排查步骤（必须逐项完成，每项给出结论）
+
+## 步骤 1：逐行推演 K 维度循环
+
+如果代码中有 K 维度的 `for k in range(0, K, BLOCK_K)` 循环，请**代入具体数值**推演：
+
+```
+取一个具体的 k 值（如 k=0, k=BLOCK_K, k=K-BLOCK_K），代入：
+- k_offsets = ?  （写出精确的范围，如 [0, 1, ..., 63]）
+- 边界 mask = ?   （写出对每个 offset，mask 是 True 还是 False）
+- 加载的元素个数 = ?
+- 对于 k ≈ K/2：mask 是否仍然全 True？
+```
+
+常见错误模式：
+- `mask = k_offsets < K - k`  当 k ≥ K/2 时全部被截断
+- `mask = offsets < K`  offsets 是局部偏移时正确，但 k_offsets 是绝对坐标时错误
+- 忘记在 mask 中使用 `k + tl.arange(...)` 的绝对值
+
+**必须给出：每个边界条件的布尔值推演结果**
+
+## 步骤 2：检查激活函数参数
+
+如果代码中有 ReLU / LeakyReLU / GELU / sigmoid / tanh：
+
+- negative_slope 数值是否与参考实现一致？
+- 对于正值，kernel 输出是否等于参考输出？（检查乘法因子）
+- 对于负值，kernel 输出 / 参考输出 是否等于 negative_slope？
+
+## 步骤 3：检查 bias 广播
+
+如果代码中有 bias 加法：
+
+- bias 的 shape 是什么？加到 acc 的哪个维度？
+- 广播方向是否正确？（bias[None, :] vs bias[:, None]）
+- bias 是否从正确的权重文件中加载？
+
+## 步骤 4：检查 tl.dot 参数
+
+- a_tile 的 shape 是 [BLOCK_M, BLOCK_K] 吗？
+- b_tile 是否需要 transpose？如果需要，transpose 前后 shape 是否正确？
+- allow_tf32 是否启用？
+
+## 步骤 5：检查输出写入
+
+- `out_ptr` 的行步长（stride）是否正确？（通常是 `out_features`，不是 `in_features`）
+- 输出 mask 是否同时覆盖 M 和 N 维度？
+
+---
+
+# 输出格式
+
+## 失败类型
+（编译错误 / 运行时崩溃 / 数值不匹配）
+
+## 步骤 1 推演结果
+（给出具体 k 值代入的推演过程）
+
+## 步骤 2-5 检查结果
+（每项明确：通过 / 不通过，不通过时说明原因）
+
+## 根本原因
+（基于以上逐项推演，给出唯一的根本原因，引用具体的代码行和推演过程）
+
+## 修正建议
+- 需要修改的代码行（给出原代码和新代码）
+- 为什么这样改能解决问题

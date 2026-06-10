@@ -1,0 +1,24 @@
+{
+  "name": "98_kldivloss",
+  "op_type": "loss",
+  "inputs": [
+    {
+      "name": "predictions",
+      "shape": null,
+      "dtype": "float32"
+    },
+    {
+      "name": "targets",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(predictions, targets):\n    return torch.nn.functional.kl_div(torch.log(predictions), targets, reduction='batchmean')"
+}

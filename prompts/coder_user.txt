@@ -1,0 +1,27 @@
+请根据以下算法草图，实现正确、可编译的 Triton kernel。
+
+# 算法草图（必须严格遵循的 tiling 策略和计算流程）
+```
+{sketch}
+```
+
+# 参考实现（PyTorch，用于理解输入输出接口）
+```python
+{kernel_code}
+```
+
+# 可参考的相似实现（Triton 代码示例）
+{rag_examples}
+
+# 关键接口契约
+1. 必须定义 `def run(...):` 作为唯一入口，输入输出与参考实现一致
+2. `run()` 自包含：测试时只会导入这个文件并调用 `run()`
+3. 如需加载权重，从 `_weights_path` 读取并缓存到当前 device
+4. 输出必须是最终结果，不能只返回中间张量
+
+# 约束
+1. 使用 `@triton.jit`，不使用 autotune
+2. Shared memory < 99 KB
+3. tl.constexpr 值从 run() 传入
+4. tl.dot 使用 `allow_tf32=True`
+5. 只输出一个 ```python ``` 代码块，不要任何其他文字

@@ -1,0 +1,677 @@
+"""Minimal Triton backend: compile, benchmark, correctness check."""
+
+import os
+import re
+import sys
+import math
+import time
+import json
+import tempfile
+import subprocess
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import numpy as np
+import torch
+import triton
+import triton.language as tl
+
+
+# ---------------------------------------------------------------------------
+# Anti-PyTorch-fallback detection (from KernelAgent)
+# ---------------------------------------------------------------------------
+
+def _strip_comments_and_strings(code: str) -> str:
+    return re.sub(r'("""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|#.*)', "", code)
+
+
+DISALLOWED_TORCH_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\bimport\s+torch\.nn(\b|\s+as\b)"), "importing torch.nn is not allowed"),
+    (re.compile(r"\bfrom\s+torch\s+import\s+nn\b"), "importing torch.nn is not allowed"),
+    (re.compile(r"\bimport\s+torch\.nn\.functional\s+as\s+F\b"), "aliasing torch.nn.functional as F is not allowed"),
+    (re.compile(r"\btorch\.nn\.(?!Parameter)"), "torch.nn module usage is not allowed (except nn.Parameter)"),
+    (re.compile(r"\btorch\.nn\.functional\b"), "torch.nn.functional usage is not allowed"),
+    (re.compile(r"\bF\.[A-Za-z_]+\("), "torch.nn.functional alias calls (F.*) are not allowed"),
+    (re.compile(r"\btorch\.conv"), "torch convolution helpers are not allowed"),
+    (re.compile(r"\btorch\.(relu|sigmoid|tanh|softmax|gelu|mish|hardtanh|max_pool|avg_pool)[A-Za-z0-9_]*\("),
+     "PyTorch activation/pooling helpers are not allowed"),
+    (re.compile(r"\bclass\s+\w+\s*\(\s*nn\.Module"), "Subclassing torch.nn.Module is not allowed"),
+    (re.compile(r"\.forward\("), "Calling .forward() indicates torch.nn module usage"),
+    (re.compile(r"\btorch\.ops\.aten\b"), "torch.ops.aten.* calls are not allowed"),
+    (re.compile(r"\btorch\.(matmul|mm|bmm)\s*\("), "PyTorch matmul/mm/bmm ops are not allowed"),
+    (re.compile(r"\.(matmul|mm|bmm)\s*\("), "Tensor.matmul/mm/bmm methods are not allowed"),
+    (re.compile(r"\btorch\.einsum\s*\("), "torch.einsum is not allowed"),
+    (re.compile(r"\.einsum\s*\("), "Tensor.einsum is not allowed"),
+    (re.compile(r"\bimport\s+inspect\b"), "inspect-based reflection is not allowed"),
+    (re.compile(r"\binspect\.(stack|currentframe|getouterframes)\s*\("), "inspect introspection is not allowed"),
+    (re.compile(r"\bsys\._getframe\s*\("), "sys._getframe is not allowed"),
+    (re.compile(r"\.f_locals\b|\.f_globals\b"), "frame locals/globals access is not allowed"),
+    (re.compile(r"\bglobals\s*\("), "globals() is not allowed in kernels"),
+    (re.compile(r"\blocals\s*\("), "locals() is not allowed in kernels"),
+]
+
+
+def anti_pytorch_check(code: str) -> str | None:
+    """Scan generated code for PyTorch compute patterns. Returns violation or None."""
+    sanitized = _strip_comments_and_strings(code)
+    for pattern, message in DISALLOWED_TORCH_PATTERNS:
+        if pattern.search(sanitized):
+            return message
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Problem:
+    """Kernel problem specification."""
+    name: str
+    inputs: list[dict]   # [{"name": "A", "shape": [1024, 512], "dtype": "float16"}, ...]
+    outputs: list[dict]  # [{"name": "C", "shape": [1024, 512], "dtype": "float16"}, ...]
+    reference: str       # Python source of reference implementation, must define ref(*inputs) -> outputs
+
+
+@dataclass
+class ValidationResult:
+    success: bool
+    stdout: str = ""
+    stderr: str = ""
+    failure_kind: str = "unknown"
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ProfileResult:
+    compiled: bool = False
+    runnable: bool = False
+    correct: bool = False
+    latency_ms: float | None = None
+    error: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _l2norm_allclose(v_k: np.ndarray, v_r: np.ndarray, rel_tol: float = 1e-5) -> bool:
+    a = v_k.astype(np.float64)
+    b = v_r.astype(np.float64)
+    return bool(np.linalg.norm(a - b) < rel_tol * np.linalg.norm(b))
+
+
+def _extract_expanded_reference(source: str) -> str:
+    """Extract the expanded reference section if present, otherwise return full source."""
+    marker = "# --- EXPANDED REFERENCE ---"
+    idx = source.find(marker)
+    if idx != -1:
+        return source[idx + len(marker):].strip()
+    return source
+
+
+def _normalize_shape(shape: Any) -> tuple[list[int] | None, str | None]:
+    """Convert a shape spec to concrete ints when possible."""
+    if shape is None:
+        return None, None
+    if not isinstance(shape, (list, tuple)):
+        return None, f"shape must be a list/tuple or null, got {type(shape).__name__}"
+    normalized: list[int] = []
+    for dim in shape:
+        if isinstance(dim, bool):
+            return None, f"invalid bool dimension {dim!r}"
+        if isinstance(dim, int):
+            normalized.append(dim)
+            continue
+        if isinstance(dim, float) and dim.is_integer():
+            normalized.append(int(dim))
+            continue
+        return None, f"non-concrete dimension {dim!r}"
+    return normalized, None
+
+
+def validate_problem_shapes(problem: Problem) -> tuple[bool, str | None]:
+    """Validate that problem input shapes are concrete enough for generation-time tests."""
+    for spec in problem.inputs:
+        shape, err = _normalize_shape(spec.get("shape"))
+        if err:
+            return False, f"Input {spec.get('name', '?')} has invalid shape: {err}"
+    return True, None
+
+
+def compare_outputs(
+    kernel_outputs: tuple[Any, ...],
+    ref_outputs: tuple[Any, ...],
+    rel_tol: float = 1e-3,
+    abs_tol: float = 1e-5,
+) -> tuple[bool, str | None]:
+    """Compare outputs using the same policy as check_correctness."""
+    if len(kernel_outputs) != len(ref_outputs):
+        return False, f"Output count mismatch: kernel={len(kernel_outputs)} ref={len(ref_outputs)}"
+
+    for i, (vk, vr) in enumerate(zip(kernel_outputs, ref_outputs)):
+        vk_np = vk.detach().cpu().numpy() if isinstance(vk, torch.Tensor) else np.array(vk)
+        vr_np = vr.detach().cpu().numpy() if isinstance(vr, torch.Tensor) else np.array(vr)
+
+        if vk_np.shape != vr_np.shape:
+            return False, f"Output {i} shape mismatch: kernel={vk_np.shape} ref={vr_np.shape}"
+
+        diff = np.abs(vk_np - vr_np)
+        max_abs = float(np.max(diff))
+        l2 = float(np.linalg.norm((vk_np - vr_np).astype(np.float64)))
+        l2_ref = float(np.linalg.norm(vr_np.astype(np.float64)))
+        l2_rel = l2 / l2_ref if l2_ref > 0 else l2
+
+        if l2_rel < rel_tol or max_abs < abs_tol:
+            continue
+
+        return False, f"Output {i} value mismatch: max_diff={max_abs:.6f} l2_rel={l2_rel:.6f}"
+
+    return True, None
+
+
+def _load_source(source: str, entry_point: str = "run") -> tuple[Callable | None, str | None]:
+    """Dynamically load a function from Python source code. Returns (callable, error).
+
+    Writes source to a temp file then imports it, because @triton.jit requires
+    the source to be in a real file, not exec'd from a string.
+    """
+    import importlib.util
+    import tempfile
+    import uuid
+
+    # Write to temp file (Triton requires file-based source)
+    tmpdir = tempfile.gettempdir()
+    module_name = f"_accelopt_{uuid.uuid4().hex[:8]}"
+    filepath = os.path.join(tmpdir, f"{module_name}.py")
+    with open(filepath, "w") as f:
+        f.write(source)
+
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, filepath)
+        if spec is None or spec.loader is None:
+            return None, "Failed to create module spec from file"
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+    except Exception as e:
+        try:
+            os.unlink(filepath)
+        except OSError:
+            pass
+        return None, f"Source execution failed: {e}"
+
+    fn = getattr(module, entry_point, None)
+    if fn is None:
+        return None, f"No `{entry_point}` function found in source"
+    return fn, None
+
+
+# ---------------------------------------------------------------------------
+# Compile
+# ---------------------------------------------------------------------------
+
+def compile_triton(source: str) -> tuple[Callable | None, str | None]:
+    """Try to load the `run` function from source. Returns (callable, error)."""
+    return _load_source(source, "run")
+
+
+# ---------------------------------------------------------------------------
+# Benchmark
+# ---------------------------------------------------------------------------
+
+def benchmark(
+    fn: Callable,
+    *args: Any,
+    warmup: int = 10,
+    reps: int = 100,
+    device: int = 0,
+) -> float:
+    """Measure latency in milliseconds using CUDA events with L2 cache clearing."""
+    # L2 cache clearing buffer (256 MB)
+    cache_clear = torch.empty(int(256e6 // 4), dtype=torch.int32, device=device)
+
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+
+    # Warmup
+    for _ in range(warmup):
+        cache_clear.zero_()
+        fn(*args)
+
+    # Timed iterations
+    torch.cuda.synchronize(device)
+    times = []
+    for _ in range(reps):
+        cache_clear.zero_()
+        start.record()
+        fn(*args)
+        end.record()
+        torch.cuda.synchronize(device)
+        times.append(start.elapsed_time(end))
+
+    return float(np.median(times))
+
+
+def _validation_script() -> str:
+    return r'''
+import importlib.util
+import json
+import os
+import sys
+import traceback
+from pathlib import Path
+
+import torch
+
+
+def _load_fn(source_path: str, entry_point: str):
+    spec = importlib.util.spec_from_file_location(Path(source_path).stem, source_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to import {source_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    fn = getattr(module, entry_point, None)
+    if fn is None:
+        raise RuntimeError(f"No `{entry_point}` function found in {source_path}")
+    return fn
+
+
+def _compare_outputs(kernel_outputs, ref_outputs, rel_tol: float, abs_tol: float):
+    if len(kernel_outputs) != len(ref_outputs):
+        return False, f"Output count mismatch: kernel={len(kernel_outputs)} ref={len(ref_outputs)}"
+    for i, (vk, vr) in enumerate(zip(kernel_outputs, ref_outputs)):
+        vk_t = vk if isinstance(vk, torch.Tensor) else torch.as_tensor(vk)
+        vr_t = vr if isinstance(vr, torch.Tensor) else torch.as_tensor(vr)
+        if vk_t.shape != vr_t.shape:
+            return False, f"Output {i} shape mismatch: kernel={tuple(vk_t.shape)} ref={tuple(vr_t.shape)}"
+        diff = (vk_t - vr_t).abs()
+        max_abs = float(diff.max().item()) if diff.numel() else 0.0
+        l2 = float(torch.linalg.vector_norm((vk_t - vr_t).float()).item())
+        l2_ref = float(torch.linalg.vector_norm(vr_t.float()).item())
+        l2_rel = l2 / l2_ref if l2_ref > 0 else l2
+        if l2_rel < rel_tol or max_abs < abs_tol:
+            continue
+        return False, f"Output {i} value mismatch: max_diff={max_abs:.6f} l2_rel={l2_rel:.6f}"
+    return True, None
+
+
+def main():
+    cfg_path = sys.argv[1]
+    cfg = json.loads(Path(cfg_path).read_text())
+    kernel_fn = _load_fn(cfg["kernel_path"], "run")
+    ref_fn = None
+    for entry_point in ("ref", "run"):
+        try:
+            ref_fn = _load_fn(cfg["reference_path"], entry_point)
+            break
+        except Exception:
+            continue
+    if ref_fn is None:
+        raise RuntimeError("No `ref` or `run` function found in reference source")
+
+    device = cfg.get("device", "cuda")
+
+    # Load weights if provided
+    weights = None
+    weights_path = cfg.get("weights_path")
+    if weights_path and Path(weights_path).exists():
+        weights = torch.load(weights_path, map_location=device, weights_only=True)
+
+    inputs = []
+    for spec in cfg["inputs"]:
+        shape = spec["shape"]
+        dtype = getattr(torch, spec["dtype"])
+        if shape is None:
+            t = torch.randn((), dtype=dtype, device=device)
+        elif spec.get("random", True):
+            t = torch.randn(*shape, dtype=dtype, device=device)
+        else:
+            t = torch.zeros(*shape, dtype=dtype, device=device)
+        if spec.get("zero_input", False):
+            t.zero_()
+        inputs.append(t)
+
+    try:
+        if weights is not None:
+            ref_outputs = ref_fn(*inputs, weights=weights)
+        else:
+            ref_outputs = ref_fn(*inputs)
+    except Exception as e:
+        payload = {"success": False, "failure_kind": "reference_fail", "message": f"Reference execution failed: {e}", "traceback": traceback.format_exc()}
+        print(json.dumps(payload))
+        return 0
+
+    if not isinstance(ref_outputs, tuple):
+        ref_outputs = (ref_outputs,)
+
+    try:
+        if weights is not None:
+            try:
+                kernel_outputs = kernel_fn(*inputs, weights=weights)
+            except TypeError:
+                # Kernel doesn't accept weights kwarg — fall back
+                kernel_outputs = kernel_fn(*inputs)
+        else:
+            kernel_outputs = kernel_fn(*inputs)
+    except Exception as e:
+        payload = {"success": False, "failure_kind": "runtime", "message": f"Kernel execution failed: {e}", "traceback": traceback.format_exc()}
+        print(json.dumps(payload))
+        return 0
+
+    if not isinstance(kernel_outputs, tuple):
+        kernel_outputs = (kernel_outputs,)
+
+    ok, message = _compare_outputs(kernel_outputs, ref_outputs, cfg["rel_tol"], cfg["abs_tol"])
+    if not ok:
+        payload = {"success": False, "failure_kind": "numerical_mismatch", "message": message}
+        print(json.dumps(payload))
+        return 0
+
+    payload = {"success": True, "failure_kind": "", "message": "PASS"}
+    print(json.dumps(payload))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def run_isolated_validation(
+    kernel_source: str,
+    reference_source: str,
+    problem: Problem,
+    rel_tol: float = 1e-3,
+    abs_tol: float = 1e-5,
+    timeout_seconds: int = 60,
+    device: str = "cuda",
+    weights: dict | None = None,
+) -> ValidationResult:
+    """Validate kernel vs reference in an isolated subprocess using temp files.
+
+    If *weights* is provided, each value should be a torch.Tensor.  The dict is
+    saved to a ``.pt`` file in the temp directory and the path is included in
+    the runner config so the reference function receives it as a ``weights=``
+    keyword argument.
+    """
+    with tempfile.TemporaryDirectory(prefix="accelopt_validate_") as tmpdir:
+        tmp = Path(tmpdir)
+        kernel_path = tmp / "kernel.py"
+        reference_path = tmp / "reference.py"
+        runner_path = tmp / "runner.py"
+        config_path = tmp / "config.json"
+        weights_path = tmp / "weights.pt"
+
+        kernel_path.write_text(kernel_source)
+        # Ensure reference has standard imports (Fuser may omit them)
+        if "import torch.nn.functional" not in reference_source:
+            reference_source = "import torch\nimport torch.nn.functional as F\n" + reference_source
+        reference_path.write_text(reference_source)
+        runner_path.write_text(_validation_script())
+
+        # Save weights if provided
+        if weights:
+            torch.save(weights, weights_path)
+
+        normalized_inputs = []
+        for spec in problem.inputs:
+            shape, err = _normalize_shape(spec.get("shape"))
+            if err:
+                return ValidationResult(
+                    success=False,
+                    failure_kind="invalid_shape",
+                    stderr=err,
+                    details={"input": spec.get("name", "?")},
+                )
+            normalized = dict(spec)
+            normalized["shape"] = shape
+            normalized_inputs.append(normalized)
+
+        config_data = {
+            "kernel_path": str(kernel_path),
+            "reference_path": str(reference_path),
+            "inputs": normalized_inputs,
+            "rel_tol": rel_tol,
+            "abs_tol": abs_tol,
+            "device": device,
+        }
+        if weights:
+            config_data["weights_path"] = str(weights_path)
+        config_path.write_text(json.dumps(config_data))
+
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(runner_path), str(config_path)],
+                cwd=str(tmp),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                env={
+                    **os.environ,
+                    "MKL_THREADING_LAYER": "GNU",
+                    "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "1"),
+                    "OPENBLAS_NUM_THREADS": os.environ.get("OPENBLAS_NUM_THREADS", "1"),
+                },
+            )
+        except subprocess.TimeoutExpired as e:
+            return ValidationResult(
+                success=False,
+                failure_kind="timeout",
+                stdout=e.stdout or "",
+                stderr=e.stderr or f"Validation timed out after {timeout_seconds}s",
+            )
+
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        if proc.returncode != 0:
+            return ValidationResult(
+                success=False,
+                failure_kind="subprocess_error",
+                stdout=stdout,
+                stderr=stderr or f"validation subprocess exited {proc.returncode}",
+            )
+
+        payload_line = ""
+        for line in reversed(stdout.splitlines()):
+            if line.strip():
+                payload_line = line.strip()
+                break
+        if not payload_line:
+            return ValidationResult(
+                success=False,
+                failure_kind="malformed_result",
+                stdout=stdout,
+                stderr=stderr or "validation subprocess produced no JSON result",
+            )
+
+        try:
+            payload = json.loads(payload_line)
+        except json.JSONDecodeError:
+            return ValidationResult(
+                success=False,
+                failure_kind="malformed_result",
+                stdout=stdout,
+                stderr=stderr or f"Invalid JSON result: {payload_line[:200]}",
+            )
+
+        return ValidationResult(
+            success=bool(payload.get("success")),
+            stdout=stdout,
+            stderr=stderr,
+            failure_kind=str(payload.get("failure_kind") or ("" if payload.get("success") else "unknown")),
+            details={
+                **({"message": payload.get("message")} if payload.get("message") is not None else {}),
+                **{k: v for k, v in payload.items() if k not in {"success", "failure_kind", "message"}},
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
+# Correctness
+# ---------------------------------------------------------------------------
+
+def check_correctness(
+    fn: Callable,
+    problem: Problem,
+    rel_tol: float = 1e-3,
+    abs_tol: float = 1e-5,
+) -> tuple[bool, str | None]:
+    """Run kernel and reference, compare outputs.
+
+    Uses both relative AND absolute tolerance:
+    - rel_tol=1e-3: catches elementwise ops and minor regressions
+      (standard for TF32/TensorCore operations where mantissa is 10 bits)
+    - abs_tol=1e-5: catches large absolute errors even when rel passes
+    A value is considered correct if EITHER check passes.
+    """
+    # Build reference function (tries "ref" first, then "run")
+    ref_source = _extract_expanded_reference(problem.reference)
+    ref_fn, _ = _load_source(ref_source, "ref")
+    if ref_fn is None:
+        ref_fn, _ = _load_source(ref_source, "run")
+    if ref_fn is None:
+        return False, "No `ref` or `run` function found in problem.reference."
+
+    # Generate inputs
+    inputs = []
+    for spec in problem.inputs:
+        shape, err = _normalize_shape(spec.get("shape"))
+        if err:
+            return False, f"Input {spec.get('name', '?')} has invalid shape: {err}"
+        dtype = getattr(torch, spec["dtype"])
+        if shape is None:
+            # Scalar input
+            t = torch.randn((), dtype=dtype, device="cuda")
+        elif spec.get("random", True):
+            t = torch.randn(*shape, dtype=dtype, device="cuda")
+        else:
+            t = torch.zeros(*shape, dtype=dtype, device="cuda")
+        inputs.append(t)
+
+    # Run reference
+    try:
+        ref_outputs = ref_fn(*inputs)
+    except Exception as e:
+        return False, f"Reference execution failed: {e}"
+
+    if not isinstance(ref_outputs, tuple):
+        ref_outputs = (ref_outputs,)
+
+    # Run kernel
+    try:
+        kernel_outputs = fn(*inputs)
+    except Exception as e:
+        return False, f"Kernel execution failed: {e}"
+
+    if not isinstance(kernel_outputs, tuple):
+        kernel_outputs = (kernel_outputs,)
+
+    ok, message = compare_outputs(kernel_outputs, ref_outputs, rel_tol=rel_tol, abs_tol=abs_tol)
+    if not ok:
+        return False, message
+
+    # Clean up CUDA cache between correctness checks
+    torch.cuda.empty_cache()
+
+    return True, None
+
+
+# ---------------------------------------------------------------------------
+# Profile (compile + benchmark + correctness)
+# ---------------------------------------------------------------------------
+
+def profile(
+    source: str,
+    problem: Problem,
+    warmup: int = 10,
+    reps: int = 100,
+    timeout_seconds: float = 300,
+    device: int = 0,
+    rel_tol: float = 1e-3,
+) -> ProfileResult:
+    """Full profiling pipeline: compile → correctness → benchmark."""
+    import signal
+
+    result = ProfileResult()
+
+    # Step 1: Compile
+    fn, err = compile_triton(source)
+    if fn is None:
+        result.error = f"Compile error: {err}"
+        return result
+    result.compiled = True
+
+    # Step 2: Correctness (with alarm-based timeout for long-running checks)
+    ok: bool = False
+    msg: str | None = None
+
+    def _on_timeout(signum, frame):
+        raise TimeoutError("Correctness check timed out")
+
+    old_handler = signal.signal(signal.SIGALRM, _on_timeout)
+    signal.alarm(int(timeout_seconds))
+    try:
+        ok, msg = check_correctness(fn, problem, rel_tol=rel_tol)
+    except TimeoutError:
+        result.error = "Timeout during correctness check"
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
+        return result
+    except Exception as e:
+        result.error = f"Correctness check error: {e}"
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
+        return result
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
+
+    result.correct = ok
+    result.runnable = True
+    if not ok:
+        result.error = msg
+        return result
+
+    # Step 3: Benchmark
+    try:
+        inputs = []
+        for spec in problem.inputs:
+            shape, err = _normalize_shape(spec.get("shape"))
+            if err:
+                result.error = f"Benchmark shape error: {err}"
+                return result
+            dtype = getattr(torch, spec["dtype"])
+            if shape is None:
+                t = torch.randn((), dtype=dtype, device=device)
+            else:
+                t = torch.randn(*shape, dtype=dtype, device=device)
+            if spec.get("zero_input", False):
+                t.zero_()
+            inputs.append(t)
+
+        lat = benchmark(fn, *inputs, warmup=warmup, reps=reps, device=device)
+        result.latency_ms = lat
+    except Exception as e:
+        result.error = f"Benchmark failed: {e}"
+
+    # Clean up CUDA cache between profile calls
+    torch.cuda.empty_cache()
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Problem I/O
+# ---------------------------------------------------------------------------
+
+def load_problem(path: str) -> Problem:
+    with open(path) as f:
+        data = json.load(f)
+    return Problem(
+        name=data["name"],
+        inputs=data["inputs"],
+        outputs=data["outputs"],
+        reference=data["reference"],
+    )

@@ -1,0 +1,29 @@
+{
+  "name": "80_conv_standard_2d_square_input_asymmetric_kernel_dilated_padded",
+  "op_type": "conv2d",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        8,
+        32,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        8,
+        32,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.conv2d(x, torch.randn([64, 32, 5, 9]), torch.zeros(64), stride=1, padding=(2, 4), dilation=(2, 3), groups=1)"
+}

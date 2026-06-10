@@ -1,0 +1,29 @@
+{
+  "name": "63_conv_standard_2d_square_input_square_kernel",
+  "op_type": "conv2d",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        16,
+        16,
+        1024,
+        1024
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        16,
+        16,
+        1024,
+        1024
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.conv2d(x, torch.randn([128, 16, 3, 3]), torch.zeros(128), stride=1, padding=0, dilation=1, groups=1)"
+}

@@ -1,0 +1,25 @@
+{
+  "name": "92_cumsum_exclusive",
+  "op_type": "scan",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        32768,
+        32768
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        32768,
+        32768
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    cumsum = torch.cumsum(x.narrow(dim=1, start=0, length=x.size(1) - 1), dim=1)\n    return torch.cat((torch.zeros_like(x.select(1, 0).unsqueeze(1)), cumsum), dim=1)"
+}

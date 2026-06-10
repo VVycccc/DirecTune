@@ -1,0 +1,27 @@
+{
+  "name": "100_hingeloss",
+  "op_type": "reduction",
+  "inputs": [
+    {
+      "name": "predictions",
+      "shape": [
+        32768,
+        32768
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "targets",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(predictions, targets):\n    return torch.mean(torch.clamp(1 - predictions * targets, min=0))"
+}

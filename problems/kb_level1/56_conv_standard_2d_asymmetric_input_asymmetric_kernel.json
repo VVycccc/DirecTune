@@ -1,0 +1,29 @@
+{
+  "name": "56_conv_standard_2d_asymmetric_input_asymmetric_kernel",
+  "op_type": "conv2d",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        8,
+        64,
+        512,
+        256
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        8,
+        64,
+        512,
+        256
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.conv2d(x, torch.randn([128, 64, 5, 7]), torch.zeros(128), stride=1, padding=0, dilation=1, groups=1)"
+}

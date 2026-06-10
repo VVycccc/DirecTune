@@ -1,0 +1,21 @@
+The Triton kernel you generated failed validation. Fix it based on the structured failure report.
+
+## Structured failure report
+```json
+{error}
+```
+
+## Current code that failed
+```python
+{code}
+```
+
+## Requirements
+1. Read the failure report carefully and identify the failure stage: anti-cheat, compile, reference execution, kernel runtime, timeout, or numerical mismatch.
+2. If anti-cheat: remove all disallowed PyTorch compute and implement the computation in Triton.
+3. If compile error: fix syntax, imports, or Triton API usage.
+4. If runtime error / timeout: fix illegal memory access, launch shape issues, oversized tiles, or bad masking.
+5. If numerical mismatch: fix the algorithm, indexing, masking, broadcasting, accumulation order, or output shape.
+6. If reference execution failed, assume the harness is exposing an interface/semantic mismatch and rewrite the kernel to better match the reference contract.
+7. Output a COMPLETE Python file with all imports, @triton.jit kernel, and def run() wrapper.
+8. Only output one ```python``` code block, nothing else.

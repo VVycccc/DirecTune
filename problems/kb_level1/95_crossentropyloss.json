@@ -1,0 +1,30 @@
+{
+  "name": "95_crossentropyloss",
+  "op_type": "loss",
+  "inputs": [
+    {
+      "name": "predictions",
+      "shape": [
+        32768,
+        4096
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "targets",
+      "shape": [
+        0,
+        4096
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(predictions, targets):\n    return torch.nn.functional.cross_entropy(predictions, targets)"
+}

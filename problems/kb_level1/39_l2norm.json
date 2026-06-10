@@ -1,0 +1,25 @@
+{
+  "name": "39_l2norm",
+  "op_type": "elementwise",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        32768,
+        65535
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        32768,
+        65535
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return x / torch.norm(x, p=2, dim=1, keepdim=True)"
+}

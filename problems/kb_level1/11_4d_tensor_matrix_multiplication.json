@@ -1,0 +1,37 @@
+{
+  "name": "11_4d_tensor_matrix_multiplication",
+  "op_type": "gemm",
+  "inputs": [
+    {
+      "name": "A",
+      "shape": [
+        8,
+        256,
+        512,
+        256
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "B",
+      "shape": [
+        256,
+        768
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        8,
+        256,
+        512,
+        256
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(A, B):\n    return torch.einsum('bijl,lk->bijk', A, B)"
+}

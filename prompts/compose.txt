@@ -1,0 +1,18 @@
+Combine the following Triton kernels into a single end-to-end implementation.
+
+## Subgraph Kernels
+{subgraph_kernels}
+
+## Data Flow
+{data_flow}
+
+## Requirements
+1. Create ONE Python file with all necessary imports, kernel definitions, and a single `def run(x)` wrapper
+2. `run(x)` must take the same input signature as the original problem and return the final output
+3. Chain the kernels: output of each subgraph feeds into the next
+4. Each subgraph kernel's `kernel_function(x, ...)` should be called with the appropriate arguments
+5. All tensor allocations and grid calculations should be inside `run()`
+6. Do NOT use any PyTorch compute operations (torch.matmul, torch.nn, etc.) — all computation must be in Triton kernels
+7. Output only ONE ```python code block
+
+Generate the composed kernel:

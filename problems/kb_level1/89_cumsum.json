@@ -1,0 +1,25 @@
+{
+  "name": "89_cumsum",
+  "op_type": "scan",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        32768,
+        32768
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        32768,
+        32768
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.cumsum(x, dim=1)"
+}

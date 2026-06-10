@@ -1,0 +1,29 @@
+{
+  "name": "40_layernorm",
+  "op_type": "normalization",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        16,
+        64,
+        256,
+        256
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        16,
+        64,
+        256,
+        256
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.layer_norm(x, [64, 256, 256], torch.ones(*[64, 256, 256]), torch.zeros(*[64, 256, 256]), eps=1e-5)"
+}

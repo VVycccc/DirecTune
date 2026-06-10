@@ -1,0 +1,375 @@
+# accelopt-triton
+
+三阶段 GPU 内核生成与优化流水线：Fuser → Generator → AccelOpt
+
+## Quick start
+
+```bash
+conda activate forge
+cd /home/wangyichen/accelopt-triton
+
+# 一次性优化（原有路径）
+python main.py --config config.yaml \
+    --problem problems/kb_level1/01_square_matrix_multiplication.json \
+    --initial problems/kb_level1/01_square_matrix_multiplication_initial.py \
+    --iters 3 --breadth 2 --num-samples 1
+
+# Episodic 外循环优化（新增 opt-in）
+python main.py --config config.yaml \
+    --problem problems/kb_level1/01_square_matrix_multiplication.json \
+    --initial problems/kb_level1/01_square_matrix_multiplication_initial.py \
+    --episodes 5 --episode-iters 4
+
+# 或直接用 orchestrator
+python optimize_loop.py --config config.yaml --episodes 5 --episode-iters 4
+```
+
+API 配置在 `config.yaml` 里，当前使用 DS4Pro (`api.deepseek.com/v1`, model `deepseek-v4-pro`)。
+
+## NCU Profiling
+
+已配置 passwordless sudo，无需密码即可采集 GPU 性能计数器：
+
+```bash
+# 验证: 无密码提示
+sudo -n ncu --version
+
+# 采集 Triton 内核指标（注意: 必须用绝对路径）
+sudo -n ncu --csv --target-processes all \
+    --log-file=output/ncu_metrics.csv \
+    --metrics="sm__cycles_active.avg,dram__throughput.avg.pct_of_peak_sustained_elapsed,lts__t_sector_hit_rate.pct,smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct" \
+    /home/wangyichen/miniconda3/envs/forge/bin/python3 script.py
+```
+
+关键限制: `sudo ncu` 会修改 PATH，必须使用 Python 解释器的绝对路径（`/home/wangyichen/miniconda3/envs/forge/bin/python3`），不能依赖 `python3` 或 `conda run`。
+
+tileforge 的 `run_ncu.py` 提供了完整的 NCU 采集/解析/prompt 生成工具函数，可直接复用。
+
+### 当前 accelopt-triton 中的 NCU 闭环
+
+- `executor()` 会对成功候选采集 `hw_metrics`，并把结果写回 candidate/result。
+- `main.py` 会在 baseline profiling 成功后，额外尝试做一次 baseline NCU 采集。
+- `search.select_candidates()` 会保留 `hw_metrics`，使下一轮 planner 能继续看到同一个候选的硬件反馈。
+- `agents.py` 会先把原始指标归纳成 **bottleneck summary**（如 `memory_bound` / `register_limited` / `tensor_core_underused` / `underutilized`），再连同原始指标一起喂给 planner 和 summarizer。
+- `summarizer` 现在比较 slow/fast kernel 时，也会同时比较 slow/fast profile，从而提炼“瓶颈 → 改动 → 指标变化 → 性能结果”的经验。
+
+### Baseline profiling 兼容性说明
+
+baseline 源码不一定总是直接包含可被正则提取的 `@triton.jit def ...` kernel。当前 `hardware_profiler.py` 已增强为：
+
+- 如果能提取到 kernel 名，就继续按 kernel-name filter 精准采集；
+- 如果提取不到，就退化为 **profile 所有实际启动的 kernel**，再优先选 `sm__cycles_active.avg` 最大的热点行做汇总；
+- 因此 baseline 即使不是最标准的内联 Triton 写法，也更有机会拿到可用的 NCU 指标，而不是直接跳过。
+
+## 架构：三阶段流水线 + 可选 Episodic 外循环
+
+```
+main.py
+ ├─ 自动检测: "nn.Module" in initial_code?
+ │   ├─ Level 1 (无 nn.Module) → 跳过 Fuser，直接 Generator → Search
+ │   └─ Level 2+ (有 nn.Module) → Fuser → Dispatch → Compose → Search
+ │
+ ├─ fuser.py       # 阶段1: LLM 分析 PyTorch Model → 提取可融合子图 JSON
+ ├─ generator.py   # 阶段2: 多 Worker asyncio 竞速 + 精炼循环 → 验证过的 Triton
+ └─ search.py      # 阶段3: Beam Search (Planner/Executor/Summarizer) → 加速
+      │
+      └─ optimize_loop.py  # [opt-in] Episodic 外循环
+           ├─ 重复短 episode 调用 run_search_episode()
+           ├─ episode_store.py   # 持久化 lessons + champion + plateau 检测
+           └─ 跨 episode 经验蒸馏 → steering next episode
+```
+
+**Episodic 外循环**（借鉴 auto-gpu-kernel 的设计）:
+- 把每次 Search 视为一个短 episode，重复多次
+- Episode 之间通过 `lessons.json` / `LESSONS.md` 持久化可泛化优化经验
+- `champion.json` 管理跨 episode 的最佳内核（只接受 >1% 改进）
+- `detect_plateau()` 检测停滞并自动调整下一 episode 策略（breadth、iters 等）
+- `prompts/planner_system.txt` 和 `summarizer_system.txt` 的 `{past_experiences_section}` / `{past_lessons_context}` 占位符注入跨 episode 知识
+
+## 模块职责
+
+| 文件 | 职责 | 行数 |
+|------|------|------|
+| `main.py` | 入口，自动路由 Level 1/2/3，包含可复用 `run_search_episode()` | ~320 |
+| `fuser.py` | 子图分解（1次 LLM 调用） | ~90 |
+| `generator.py` | 多 Worker 竞速生成 + 精炼 | ~250 |
+| `agents.py` | Planner/Executor/Summarizer LLM agent，支持 persistent_lessons | ~400 |
+| `search.py` | 纯 Beam Search + 候选选择 + 经验管理 | ~150 |
+| `triton_backend.py` | 编译/计时/正确性/反PyTorch检测 | ~370 |
+| **`optimize_loop.py`** | **Episodic 外循环 orchestrator** | ~320 |
+| **`episode_store.py`** | **持久化 lessons/champion + plateau 检测 + lesson 蒸馏** | ~550 |
+| `scripts/convert_kb_level2.py` | Level 2/3 转换：权重提取 + expanded reference | ~300 |
+| `scripts/convert_kb_level1.py` | Level 1 转换（flashinfer-bench → Problem JSON） | ~150 |
+| `scripts/batch_run.py` | 批量实验执行器 | ~90 |
+| `prompts/` | 9 个独立 .txt 模板，含 `{past_experiences_section}` / `{past_lessons_context}` 占位符 | — |
+
+**prompts 可变部分**：每个 prompt 独立一个 .txt，`{var}` 占位符。改 prompt 不需要改代码。
+
+## 配置 (config.yaml)
+
+```yaml
+model: {url, model, api_key}    # LLM 配置
+iters, breadth, num_samples     # AccelOpt 超参
+gen_workers, gen_refinement_rounds  # Generator 超参
+problem, initial_solution       # 路径
+
+# Episodic 外循环配置（新增，通过 --episodes 启用）
+episodic:
+  episodes: 5                   # Episode 数量
+  episode_iters: 4              # 每 episode 迭代数
+  plateau_window: 3             # 停滞检测窗口
+  plateau_marginal_speedup: 1.01
+  plateau_high_failure_rate: 0.7
+  max_lessons: 50               # 最大持久化经验数
+```
+
+批量实验：复制 config.yaml 改参数，循环 `python main.py --config configs/xxx.yaml`。
+
+## 关键设计决策
+
+### Generator 正确性
+- **反 PyTorch 检测** (`triton_backend.py:anti_pytorch_check`): 22 个正则扫描生成的代码，发现 `torch.relu/matmul/nn.Module` 等即拒绝
+- **精炼循环**: 编译/运行错误反馈给 LLM 重试，默认最多 4 轮
+- **Level 2+ 权重可见性**: 转换时提取 Model state_dict，expanded reference 中以具名变量暴露权重形状
+
+### Level 2+ 的 Expanded Reference
+`scripts/convert_kb_level2.py` 生成的 reference 包含：
+1. 所有权重以 `_weights['key']` 加载，注释标注形状
+2. 原始 forward body 展开为显式 `_torch.nn.functional.linear/relu/...` 调用
+3. 常量（scaler factor, clamp_min 等）以内联字面量显示
+
+### 容差策略
+- Level 1: `rel_tol=1e-3`
+- Level 2+: `rel_tol=1e-2`（TF32 TensorCore 精度损失 + 大 K 累积误差）
+- `check_correctness` 使用 l2norm 相对 + 绝对组合检查
+
+### GPU 内存
+- asyncio Lock 串行化 CUDA 操作（`generator.py:_gpu_lock`）
+- 每轮/每次 correctness check 后 `torch.cuda.empty_cache()`
+- gen_workers > 1 在大张量问题上可能 OOM
+
+## KernelBench 数据集
+
+### Level 1 (100 题)
+`problems/kb_level1/` — 纯数学算子（matmul, relu, softmax 等）
+- 无 nn.Module，无权重
+- Generator 直接生成 Triton
+- 通过率 ~80%，加速 1.1x~1.7x
+
+### Level 2 (100 题)
+`problems/kb_level2/` — 融合算子（含 nn.Module 权重）
+- Fuser 分解 → Dispatch 每个子图 → Compose 拼接
+- Matmul/Gemm 类工作良好（1.3x~90x）
+- Conv2d 类 LLM 写不出 Triton
+
+### Level 3 (50 题)
+`problems/kb_level3/` — 完整模型（MLP, ResNet, ViT 等）
+- 多层 Linear/Conv 权重可达 2.6GB
+- Fuser + Dispatch 可拆解，但大规模 Triton 生成受限
+
+### Episodic 外循环设计
+- **Opt-in**: `--episodes` 未设置时走原有一次性路径，行为完全不变
+- **两层经验分离**: `search.py` 的 `experiences` 是 episode 内短期记忆，`episode_store.py` 的 `lessons.json` 是跨 episode 持久化经验
+- **Champion 管理**: 只接受 >1% 改进且 correct 的内核；失败 episode 保留旧 champion；历史完整记录
+- **Plateau 检测**: 3 个信号（边际改进、高失败率、champion 停滞），规则驱动无需额外 LLM 调用
+- **Prompt 注入**: `{past_experiences_section}`（持久化经验）和 episode 内 `experiences`（短期记忆）在 planner system prompt 中明确分开
+- **产物结构**:
+  ```
+  output/
+  ├── episodes/ep_001/{checkpoint_iter*.json, episode_summary.json}
+  ├── lessons.json        ← 机器可读
+  ├── LESSONS.md          ← 人类可读
+  ├── champion.json       ← 跨 episode 最佳内核
+  └── episodic_report.json
+  ```
+
+## 已知限制
+
+1. **大权重 (2GB+)**: 受 24GB GPU 限制
+2. **Fuser dispatch 失败**: 子图 Generator 全部失败时，AccelOpt 回退到直接优化原始 reference
+3. **Gen workers > 1**: 串行化 GPU 访问，实际并发度受限于 asyncio Lock
+4. **Conv 生成**: LLM 写不出正确的 Triton conv（索引计算复杂），详见「Conv 生成」节。Level 2 conv 融合题受限于权重传递链路，已验证可走通但生成质量取决于模型能力。
+
+---
+
+## 2026-06-11 修复记录：Conv 流水线 Bug + 前后端 API 分离
+
+### API 分离
+
+`config.yaml` 新增 `model_frontend` / `model_backend`，允许 Fuser/Generator/Compose 和 Beam Search 使用不同 API：
+
+```yaml
+model_frontend:  # Fuser + Generator + Compose → AutoDL gpt-5.4
+model_backend:   # Planner + Executor + Summarizer → DS4Pro
+```
+
+不配置时 fallback 到 `model`，向后兼容。
+
+改动文件：`config.yaml`, `fuser.py:137`, `generator.py:465`, `main.py:357`, `optimize_loop.py:505`, `agents.py:217/295/495`
+
+### Conv 流水线 7 项修复
+
+| # | 问题 | 类型 | 文件 | 修复 |
+|---|------|------|------|------|
+| 1 | `torch.randn(*shape)` 未归一化，符号化 shape 崩溃 | 项目逻辑 | `triton_backend.py:profile()`, `generator.py:_worker_v2/_worker`, `hardware_profiler.py:_build_ncu_bench_wrapper` | 4 处加 `_normalize_shape` 校验 |
+| 2 | Fuser prompt 要求符号化 shape `["N","C","H","W"]` | 项目逻辑 | `prompts/extract_subgraphs.txt` | 改为要求具体整数值 |
+| 3 | Fuser 返回空数组时崩溃 | 项目逻辑 | `main.py` | 加 fallback：跳过 dispatch/compose，直接 baseline profiling |
+| 4 | Fuser dispatch 用全模型 Problem，子图 shape 不匹配 | 项目逻辑 | `main.py` dispatch 段 | 为每个子图构造独立 `Problem(sub_inputs, sub_output, ref_code)` |
+| 5 | 验证环境无权重 → `'NoneType' object is not subscriptable` | 项目逻辑 | `triton_backend.py:run_isolated_validation`, `_validation_script`, `generator.py`, `main.py` | 加载 .pt → 按 shape 映射 key → 传入子进程 → 传给 ref_fn 和 kernel_fn |
+| 6 | reference_code 缺少 `import torch.nn.functional as F` | 项目逻辑 | `triton_backend.py:run_isolated_validation` | 写入 reference 前自动注入标准 imports |
+| 7 | `latency_ms=None` 时 format 崩溃 | 项目逻辑 | `main.py` | `{None:.4f}` → 判断后打 `N/A` |
+
+### 验证结果 (61_ConvTranspose3d_ReLU_GroupNorm)
+
+改前：`randn() crash` → 未进入 Generator
+改后：Fuser 提取 2 子图（具体 shape）→ 权重加载+映射成功 → Generator Designer→Coder→Conductor 正常精炼 → 验证通过 → 进入 Search 阶段
+
+剩余问题属于 **LLM 生成质量**（写不出正确的 conv_transpose3d Triton、GroupNorm 数值偏差），非流水线 bug。
+
+---
+
+## 待解决：Conv 生成
+
+### 现状
+Level 1 含 37 道 conv 题（50-87）、Level 2 含 10 道 conv 融合题。**全部无法通过 Generator**——LLM 从零写不出正确的 Triton 卷积。
+
+### 根因
+卷积需要正确的 stride/padding/dilation 索引计算：
+```python
+h_in = oh * stride_h + kh * dilation_h - pad_h
+w_in = ow * stride_w + kw * dilation_w - pad_w
+```
+LLM 总是把索引关系搞错，生成的代码要么越界崩溃，要么数值错误——索引计算和乘加逻辑耦合在同一个内核里，复杂度叠加。
+
+### 为什么 KernelAgent 能跑？
+KernelAgent 并非有特殊 conv 处理——同样是 LLM 纯生成。差异在于：
+
+| 维度 | KernelAgent | accelopt-triton |
+|------|-------------|-----------------|
+| 模型 | **GPT-5 / Claude Sonnet 4** | deepseek-v4-pro |
+| 并行 worker | **4 个**竞速 | 1 个 |
+| 精炼轮数 | **10 轮** | 4 轮 |
+| 反 PyTorch 检测 | 同样禁止 torch.conv* | 同样禁止 |
+| Conv 模板/分解 | **无** | **无** |
+
+更强的模型 + 更多重试 = 概率上覆盖更多题目，但并非从根本上解决 conv 问题。
+
+### 方案：im2col + GEMM 模板回退
+
+卷积可以等价转换为矩阵乘法：
+
+```
+原始: input[N,C,H,W] ⊗ weight[F,C,KH,KW] → output[N,F,OH,OW]
+
+等价:
+  im2col: input[N,C,H,W] → matrix[N*OH*OW, C*KH*KW]  (仅索引重排)
+  GEMM:   matrix[N*OH*OW, C*KH*KW] × weight[C*KH*KW, F] → output[N*OH*OW, F]
+  reshape: output[N*OH*OW, F] → output[N,F,OH,OW]
+```
+
+**LLM 写不对索引，但我们可以提供正确的索引计算。** im2col 那步不需要计算，只需正确的索引公式。GEMM 那步用 `tl.dot` 走 TensorCore 加速。分两步拆开，每步都简单正确。
+
+可复用资产：`/home/wangyichen/tilelang/examples/convolution/example_convolution.py` 有完整、已验证的 im2col+GEMM 实现，需翻译为 `@triton.jit`。
+
+**实施路径：**
+1. 新建 `conv_templates.py`：翻译 tilelang im2col+GEMM → `@triton.jit`，覆盖 Conv1d/2d/3d + stride/padding/dilation/groups
+2. 修复 `scripts/convert_kb_level2.py`：`nn.Conv2d` 被错误展开为 `F.linear`（4D 张量不能传 linear），应保持 `F.conv2d`
+3. 在 `generator.py` 添加回退：LLM 全失败 + op_type 是 conv → 自动使用模板
+4. Level 2 expanded reference 修复后才能正确验证 conv 融合题
+
+## 与原 AccelOpt 的关系
+
+本项目和 `/home/wangyichen/AccelOpt` 相互独立：
+- 去掉了 flashinfer-bench 依赖，直接使用 Triton
+- 新增 Fuser + Generator 阶段
+- 所有 prompt 从嵌套目录扁平化为独立 .txt
+- 配置从分散 JSON 集中到单一 YAML
+
+---
+
+## Generator 接口规范（可替换）
+
+`generate_kernel()` 是 Generator 和 Search 之间的唯一接口，替换时只需保持此签名。
+
+### 函数签名
+
+```python
+async def generate_kernel(
+    problem: Problem,        # 问题定义（输入/输出形状、dtype、reference）
+    baseline_code: str,      # 参考实现源码（PyTorch，供 LLM 理解计算逻辑）
+    optimization_plan: str,  # 实现方案（操作链、形状、权重、Triton 实现要点）
+    config: dict,            # config.yaml 全量字典
+) -> dict | None:
+```
+
+### 返回值
+
+```python
+# 成功：返回包含正确 Triton 内核的字典
+{
+    "worker_id": 0,              # int: worker 编号（单 worker 时为 0）
+    "code": "...",               # str: 完整 Triton Python 源码
+    "latency_ms": 0.405,         # float: 基准测试延迟（毫秒）
+    "refinement_rounds": 2,      # int: 精炼轮数（0 = 首轮直接通过）
+}
+
+# 失败：返回 None
+None
+```
+
+### 内部流程（当前实现）
+
+```
+_worker()
+  ├─ 1. LLM 生成 Triton 代码
+  │     model=config["model"]["model"]
+  │     system=prompts/executor_system.txt (含 Triton API 参考、硬件参数)
+  │     user=prompts/executor_user.txt  (注入 {problem_code}, {kernel_code}, {optimization_plan})
+  │     温度=config["gen_temperature"] (首次) / 0.3 (精炼)
+  │     max_tokens=20000
+  │
+  ├─ 2. 反 PyTorch 检测 (anti_pytorch_check)
+  │     22 个正则，拒绝 torch.matmul/nn.Module/F.relu 等
+  │
+  ├─ 3. 编译 (compile_triton)
+  │     导入源码 → 查找 def run(*args): 函数
+  │     返回 (callable, error_message)
+  │
+  ├─ 4. 隔离验证 (run_isolated_validation)
+  │     子进程中运行 kernel + reference → 对比输出
+  │     失败返回 ValidationResult (failure_kind: compile_error/runtime/numerical_mismatch/...)
+  │
+  ├─ 5. 精炼循环 (最多 config["gen_refinement_rounds"] 轮)
+  │     失败反馈 → LLM 修正 → 回到步骤 2
+  │
+  └─ 6. 基准测试 (benchmark)
+        warmup=10, reps=100, CUDA event 测时
+```
+
+### 依赖的内部函数
+
+| 函数 | 位置 | 签名 | 用途 |
+|------|------|------|------|
+| `anti_pytorch_check` | `triton_backend.py:55` | `(code: str) -> str \| None` | 扫描生成代码中的 PyTorch 调用 |
+| `compile_triton` | `triton_backend.py:215` | `(source: str) -> tuple[Callable \| None, str \| None]` | 从源码加载 `run()` 函数 |
+| `run_isolated_validation` | `triton_backend.py:365` | `(kernel_source, reference_source, problem, rel_tol, abs_tol, ...) -> ValidationResult` | 子进程隔离验证 |
+| `benchmark` | `triton_backend.py:224` | `(fn: Callable, *args, warmup, reps, device) -> float` | CUDA event 测延迟 |
+| `validate_problem_shapes` | `triton_backend.py:134` | `(problem: Problem) -> tuple[bool, str \| None]` | 验证输入形状合法性 |
+
+### 两个调用点的区别
+
+| | Fuser dispatch (main.py) | Search 阶段 (agents.py) |
+|---|---|---|
+| `optimization_plan` | `_build_dispatch_plan(sg)` 生成的结构化方案 | Planner LLM 基于当前候选+经验生成的优化方案 |
+| `baseline_code` | 子图的 reference_code（PyTorch） | 当前最佳候选的 code（可能是 Triton） |
+| 目的 | **从零生成** Triton kernel | **优化现有** Triton kernel |
+| 失败处理 | 跳过该子图，最终可能回退到 PyTorch baseline | 保留上一轮候选 |
+
+### 替换要求
+
+替换 `generate_kernel()` 只需保证：
+1. **函数签名不变** — `(problem, baseline_code, optimization_plan, config) -> dict | None`
+2. **返回值结构不变** — 至少包含 `{"code": str, "latency_ms": float}`
+3. **正确性保证** — 返回的 code 必须是已经过验证的正确 Triton 内核
+4. **延迟测量** — latency_ms 必须通过 CUDA event 等可靠方式测出
+5. **异步** — 保持 `async`，内部 LLM 调用使用 `asyncio.sleep` 做指数退避重试

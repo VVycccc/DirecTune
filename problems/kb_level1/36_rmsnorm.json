@@ -1,0 +1,29 @@
+{
+  "name": "36_rmsnorm",
+  "op_type": "reduction",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        112,
+        64,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        112,
+        64,
+        512,
+        512
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    rms = torch.sqrt(torch.mean(x ** 2, dim=1, keepdim=True) + self.eps)\n    return x / rms"
+}

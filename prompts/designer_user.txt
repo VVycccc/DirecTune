@@ -1,0 +1,36 @@
+请为以下算子设计一个 Triton kernel 的算法草图。
+
+# 实现方案
+{optimization_plan}
+
+# 参考实现（PyTorch，仅用于理解计算逻辑）
+```python
+{kernel_code}
+```
+
+# 可参考的成功实现（如有）
+{rag_examples}
+
+请按以下结构输出算法草图：
+
+## 计算分解
+- Grid 如何划分？每个 block 计算输出的哪一部分？
+- 如果用 2D grid，(grid_m, grid_n) 如何确定？
+
+## Tiling 策略
+- BLOCK_M, BLOCK_N, BLOCK_K 的具体值
+- Shared memory 预算计算（公式 + 数值）
+
+## 数据流
+1. 加载：从 global memory 加载哪些 tile？
+2. 计算：tile 在寄存器/accumulator 中如何计算？
+3. 写出：结果如何写回 global memory？
+4. 融合：逐元素操作在哪个步骤执行？
+
+## 关键优化
+- 是否用 tl.dot (Tensor Core)？
+- 是否有循环展开 (num_stages)？
+- 是否有 mask 处理非对齐维度？
+
+## 边界处理
+- 如何处理 M/N/K 不能被 BLOCK 整除的情况？

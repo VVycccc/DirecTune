@@ -1,0 +1,29 @@
+{
+  "name": "45_average_pooling_2d",
+  "op_type": "pooling",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        16,
+        64,
+        2048,
+        2048
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": [
+        16,
+        64,
+        2048,
+        2048
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(x):\n    return torch.nn.functional.avg_pool2d(x, kernel_size=11, stride=1, padding=0, dilation=1)"
+}

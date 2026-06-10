@@ -1,0 +1,24 @@
+{
+  "name": "15_matmul_for_lower_triangular_matrices",
+  "op_type": "gemm",
+  "inputs": [
+    {
+      "name": "A",
+      "shape": null,
+      "dtype": "float32"
+    },
+    {
+      "name": "B",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn.functional\nimport math\n\ndef run(A, B):\n    return torch.tril(torch.matmul(A, B))"
+}
