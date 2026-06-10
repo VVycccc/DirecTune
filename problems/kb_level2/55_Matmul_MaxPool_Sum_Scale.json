@@ -1,0 +1,22 @@
+{
+  "name": "l2_55_Matmul_MaxPool_Sum_Scale",
+  "op_type": "fusion",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        128,
+        32768
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn as nn\n\nclass Model(nn.Module):\n    \"\"\"\n    Model that performs matrix multiplication, max pooling, sum, and scaling.\n    \"\"\"\n    def __init__(self, in_features, out_features, kernel_size, scale_factor):\n        super(Model, self).__init__()\n        self.matmul = nn.Linear(in_features, out_features)\n        self.max_pool = nn.MaxPool1d(kernel_size)\n        self.scale_factor = scale_factor\n\n    def forward(self, x):\n        \"\"\"\n        Args:\n            x (torch.Tensor): Input tensor of shape (batch_size, in_features).\n\n        Returns:\n            torch.Tensor: Output tensor of shape (batch_size, out_features).\n        \"\"\"\n        x = self.matmul(x)\n        x = self.max_pool(x.unsqueeze(1)).squeeze(1)\n        x = torch.sum(x, dim=1)\n        x = x * self.scale_factor\n        return x\n\nbatch_size = 128\nin_features = 32768\nout_features = 32768\nkernel_size = 2\nscale_factor = 0.5\n\ndef get_inputs():\n    return [torch.rand(batch_size, in_features)]\n\ndef get_init_inputs():\n    return [in_features, out_features, kernel_size, scale_factor]\n# Frozen weights (loaded from .pt at module init):\n#   matmul.weight: [32768, 32768] (float32)\n#   matmul.bias: [32768] (float32)\n\n# --- EXPANDED REFERENCE ---\n# The actual computation performed by Model.forward().\n# Triton kernel should implement equivalent operations using the weight tensors below.\n\nimport torch as _torch\n_weights_path = \"/home/wangyichen/accelopt-triton/problems/kb_level2/55_Matmul_MaxPool_Sum_Scale_weights.pt\"\n_weights = None\n_device = None\n\ndef _init_weights(device):\n    global _weights, _device\n    _weights = {k: v.to(device) for k, v in _torch.load(_weights_path, map_location='cpu', weights_only=True).items()}\n\ndef run(x):\n    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):\n        _init_weights(x.device)\n    matmul_bias = _weights['matmul.bias']  # [32768]\n    matmul_weight = _weights['matmul.weight']  # [32768, 32768]\n\n    x = _torch.nn.functional.linear(x, matmul_weight, matmul_bias)\n    x = _torch.nn.functional.max_pool1d(x.unsqueeze(1), kernel_size=2).squeeze(1)\n    x = _torch.sum(x, dim=1)\n    x = x * 0.5\n    return x\n"
+}

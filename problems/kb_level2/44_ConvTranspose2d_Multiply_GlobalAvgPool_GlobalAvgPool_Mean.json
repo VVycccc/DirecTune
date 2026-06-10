@@ -1,0 +1,24 @@
+{
+  "name": "l2_44_ConvTranspose2d_Multiply_GlobalAvgPool_GlobalAvgPool_Mean",
+  "op_type": "fusion",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        16,
+        64,
+        128,
+        128
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn as nn\n\nclass Model(nn.Module):\n    \"\"\"\n    Model that performs a transposed convolution, multiplies by a scalar, applies global average pooling, \n    another global average pooling\n    \"\"\"\n    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, multiplier):\n        super(Model, self).__init__()\n        self.conv_transpose = nn.ConvTranspose2d(in_channels, out_channels, kernel_size, stride=stride, padding=padding, output_padding=output_padding)\n        self.multiplier = multiplier\n\n    def forward(self, x):\n        x = self.conv_transpose(x)\n        x = x * self.multiplier\n        x = torch.mean(x, dim=[2, 3], keepdim=True)  # First global average pooling\n        x = torch.mean(x, dim=[2, 3], keepdim=True)  # Second global average pooling\n        return x\n\nbatch_size = 16\nin_channels = 64\nout_channels = 128\nheight, width = 128, 128\nkernel_size = 3\nstride = 2\npadding = 1\noutput_padding = 1\nmultiplier = 0.5\n\ndef get_inputs():\n    return [torch.rand(batch_size, in_channels, height, width)]\n\ndef get_init_inputs():\n    return [in_channels, out_channels, kernel_size, stride, padding, output_padding, multiplier]\n# Frozen weights (loaded from .pt at module init):\n#   conv_transpose.weight: [64, 128, 3, 3] (float32)\n#   conv_transpose.bias: [128] (float32)\n\n# --- EXPANDED REFERENCE ---\n# The actual computation performed by Model.forward().\n# Triton kernel should implement equivalent operations using the weight tensors below.\n\nimport torch as _torch\n_weights_path = \"/home/wangyichen/accelopt-triton/problems/kb_level2/44_ConvTranspose2d_Multiply_GlobalAvgPool_GlobalAvgPool_Mean_weights.pt\"\n_weights = None\n_device = None\n\ndef _init_weights(device):\n    global _weights, _device\n    _weights = {k: v.to(device) for k, v in _torch.load(_weights_path, map_location='cpu', weights_only=True).items()}\n\ndef run(x):\n    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):\n        _init_weights(x.device)\n    conv_transpose_bias = _weights['conv_transpose.bias']  # [128]\n    conv_transpose_weight = _weights['conv_transpose.weight']  # [64, 128, 3, 3]\n\n    x = _torch.nn.functional.conv_transpose2d(x, conv_transpose_weight, conv_transpose_bias)\n    x = x * 0.5\n    x = _torch.mean(x, dim=[2, 3], keepdim=True)  # First global average pooling\n    x = _torch.mean(x, dim=[2, 3], keepdim=True)  # Second global average pooling\n    return x\n"
+}

@@ -1,0 +1,25 @@
+{
+  "name": "l2_48_Conv3d_Scaling_Tanh_Multiply_Sigmoid",
+  "op_type": "fusion",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        128,
+        3,
+        16,
+        64,
+        64
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn as nn\n\nclass Model(nn.Module):\n    \"\"\"\n    Model that performs a 3D convolution, scales the output, applies tanh, multiplies by a scaling factor, and applies sigmoid.\n    \"\"\"\n    def __init__(self, in_channels, out_channels, kernel_size, scaling_factor, bias_shape):\n        super(Model, self).__init__()\n        self.conv = nn.Conv3d(in_channels, out_channels, kernel_size)\n        self.scaling_factor = nn.Parameter(torch.randn(bias_shape))\n        self.bias = nn.Parameter(torch.randn(bias_shape)) \n\n    def forward(self, x):\n        x = self.conv(x)\n        x = x * self.scaling_factor \n        x = torch.tanh(x)\n        x = x * self.bias\n        x = torch.sigmoid(x)\n        return x\n\nbatch_size = 128\nin_channels = 3\nout_channels = 16\ndepth, height, width = 16, 64, 64\nkernel_size = 3\nscaling_factor = 2\nbias_shape = (out_channels, 1, 1, 1)\n\ndef get_inputs():\n    return [torch.rand(batch_size, in_channels, depth, height, width)]\n\ndef get_init_inputs():\n    return [in_channels, out_channels, kernel_size, scaling_factor, bias_shape]\n# Frozen weights (loaded from .pt at module init):\n#   scaling_factor: [16, 1, 1, 1] (float32)\n#   bias: [16, 1, 1, 1] (float32)\n#   conv.weight: [16, 3, 3, 3, 3] (float32)\n#   conv.bias: [16] (float32)\n\n# --- EXPANDED REFERENCE ---\n# The actual computation performed by Model.forward().\n# Triton kernel should implement equivalent operations using the weight tensors below.\n\nimport torch as _torch\n_weights_path = \"/home/wangyichen/accelopt-triton/problems/kb_level2/48_Conv3d_Scaling_Tanh_Multiply_Sigmoid_weights.pt\"\n_weights = None\n_device = None\n\ndef _init_weights(device):\n    global _weights, _device\n    _weights = {k: v.to(device) for k, v in _torch.load(_weights_path, map_location='cpu', weights_only=True).items()}\n\ndef run(x):\n    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):\n        _init_weights(x.device)\n    bias = _weights['bias']  # [16, 1, 1, 1]\n    conv_bias = _weights['conv.bias']  # [16]\n    conv_weight = _weights['conv.weight']  # [16, 3, 3, 3, 3]\n    scaling_factor = _weights['scaling_factor']  # [16, 1, 1, 1]\n\n    x = _torch.nn.functional.conv3d(x, conv_weight, conv_bias)\n    x = x * scaling_factor \n    x = _torch.tanh(x)\n    x = x * bias\n    x = _torch.sigmoid(x)\n    return x\n"
+}

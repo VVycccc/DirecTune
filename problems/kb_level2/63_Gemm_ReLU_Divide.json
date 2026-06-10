@@ -1,0 +1,22 @@
+{
+  "name": "l2_63_Gemm_ReLU_Divide",
+  "op_type": "fusion",
+  "inputs": [
+    {
+      "name": "x",
+      "shape": [
+        1024,
+        8192
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "output",
+      "shape": null,
+      "dtype": "float32"
+    }
+  ],
+  "reference": "import torch\nimport torch.nn as nn\n\nclass Model(nn.Module):\n    \"\"\"\n    Simple model that performs a matrix multiplication, applies ReLU, and divides by a constant.\n    \"\"\"\n    def __init__(self, in_features, out_features, divisor):\n        super(Model, self).__init__()\n        self.linear = nn.Linear(in_features, out_features)\n        self.divisor = divisor\n\n    def forward(self, x):\n        x = self.linear(x)\n        x = torch.relu(x)\n        x = x / self.divisor\n        return x\n\nbatch_size = 1024\nin_features = 8192\nout_features = 8192\ndivisor = 2.0\n\ndef get_inputs():\n    return [torch.rand(batch_size, in_features)]\n\ndef get_init_inputs():\n    return [in_features, out_features, divisor]\n# Frozen weights (loaded from .pt at module init):\n#   linear.weight: [8192, 8192] (float32)\n#   linear.bias: [8192] (float32)\n\n# --- EXPANDED REFERENCE ---\n# The actual computation performed by Model.forward().\n# Triton kernel should implement equivalent operations using the weight tensors below.\n\nimport torch as _torch\n_weights_path = \"/home/wangyichen/accelopt-triton/problems/kb_level2/63_Gemm_ReLU_Divide_weights.pt\"\n_weights = None\n_device = None\n\ndef _init_weights(device):\n    global _weights, _device\n    _weights = {k: v.to(device) for k, v in _torch.load(_weights_path, map_location='cpu', weights_only=True).items()}\n\ndef run(x):\n    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):\n        _init_weights(x.device)\n    linear_bias = _weights['linear.bias']  # [8192]\n    linear_weight = _weights['linear.weight']  # [8192, 8192]\n\n    x = _torch.nn.functional.linear(x, linear_weight, linear_bias)\n    x = _torch.relu(x)\n    x = x / 2.0\n    return x\n"
+}
