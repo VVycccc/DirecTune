@@ -6,6 +6,9 @@ Combine the following Triton kernels into a single end-to-end implementation.
 ## Data Flow
 {data_flow}
 
+## Weight Info
+{weight_info}
+
 ## Requirements
 1. Create ONE Python file with all necessary imports, kernel definitions, and a single `def run(x)` wrapper
 2. `run(x)` must take the same input signature as the original problem and return the final output
@@ -13,6 +16,7 @@ Combine the following Triton kernels into a single end-to-end implementation.
 4. Each subgraph kernel's `kernel_function(x, ...)` should be called with the appropriate arguments
 5. All tensor allocations and grid calculations should be inside `run()`
 6. Do NOT use any PyTorch compute operations (torch.matmul, torch.nn, etc.) — all computation must be in Triton kernels
-7. Output only ONE ```python code block
+7. CRITICAL — Weight handling: at the top of `run()`, load all weights from `_weights_path` using `torch.load(_weights_path, map_location='cuda', weights_only=True)`. Then extract and pass the correct subset to each sub-kernel's call. The weight_keys column above tells you which weight keys each sub-kernel needs.
+8. Output only ONE ```python code block
 
 Generate the composed kernel:

@@ -499,7 +499,19 @@ async def main_episodic():
                     f"### {k['id']}\n```python\n{k['code']}\n```" for k in sub_kernels
                 )
                 flow = " → ".join(k['id'] for k in sub_kernels)
-                compose_user = compose_template.replace("{subgraph_kernels}", kernel_list).replace("{data_flow}", flow)
+
+                weight_lines = ["| subgraph | weight_keys |",
+                                "|----------|-------------|"]
+                for sg in subgraphs:
+                    if sg["id"] in [k["id"] for k in sub_kernels]:
+                        wkeys = list(sg.get("weight_shapes", {}).keys()) if sg.get("weight_shapes") else []
+                        weight_lines.append(f"| {sg['id']} | {wkeys} |")
+                weight_info = "\n".join(weight_lines) if len(weight_lines) > 2 else "None (no weights)"
+
+                compose_user = (compose_template
+                    .replace("{subgraph_kernels}", kernel_list)
+                    .replace("{data_flow}", flow)
+                    .replace("{weight_info}", weight_info))
 
                 from openai import AsyncOpenAI as _A
                 _fc = config.get("model_frontend", config["model"])
