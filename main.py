@@ -395,6 +395,39 @@ async def main():
             # Compose: chain sub-kernels into one
             if sub_kernels:
                 print(f"Composing {len(sub_kernels)} sub-kernels...")
+
+                # Build remapped weights file with simplified keys for Compose
+                compose_weights_path = None
+                raw_weights_path = config["initial_solution"].replace("_initial.py", "_weights.pt")
+                if Path(raw_weights_path).exists():
+                    raw = torch.load(raw_weights_path, map_location="cpu", weights_only=True)
+                    unified = {}  # {subgraph_id: {fuser_key: tensor}}
+                    for sg in subgraphs:
+                        if sg["id"] not in [k["id"] for k in sub_kernels]:
+                            continue
+                        sg_weights = {}
+                        for fuser_key, fuser_shape in (sg.get("weight_shapes") or {}).items():
+                            if fuser_shape is None:
+                                continue
+                            for raw_key, raw_tensor in raw.items():
+                                if list(raw_tensor.shape) == fuser_shape:
+                                    sg_weights[fuser_key] = raw_tensor
+                                    break
+                        if sg_weights:
+                            unified[sg["id"]] = sg_weights
+                    if unified:
+                        # Flatten with subgraph-id prefix to avoid key collisions
+                        prefixed = {}
+                        for sg_id, sg_weights in unified.items():
+                            for k, v in sg_weights.items():
+                                prefixed[f"{sg_id}/{k}"] = v
+                        os.makedirs(config["output_dir"], exist_ok=True)
+                        compose_weights_path = str(Path(config["output_dir"]) / "_compose_weights.pt")
+                        torch.save(prefixed, compose_weights_path)
+                        print(f"  Saved remapped weights for Compose: {compose_weights_path} ({len(prefixed)} tensors)")
+                    else:
+                        unified = None
+
                 compose_prompt = Path(config["prompt_dir"]) / "compose.txt"
                 compose_template = open(str(compose_prompt)).read()
                 kernel_list = "\n\n".join(
@@ -402,13 +435,14 @@ async def main():
                 )
                 flow = " → ".join(k['id'] for k in sub_kernels)
 
-                # Build weight info for Compose prompt
-                weight_lines = ["| subgraph | weight_keys |",
-                                "|----------|-------------|"]
+                # Build weight info for Compose prompt (with prefixed keys)
+                weight_lines = ["| subgraph | prefixed_keys |",
+                                "|----------|---------------|"]
                 for sg in subgraphs:
                     if sg["id"] in [k["id"] for k in sub_kernels]:
-                        wkeys = list(sg.get("weight_shapes", {}).keys()) if sg.get("weight_shapes") else []
-                        weight_lines.append(f"| {sg['id']} | {wkeys} |")
+                        wkeys = sg.get("weight_shapes") or {}
+                        prefixed_keys = [f"{sg['id']}/{k}" for k in wkeys if wkeys[k] is not None]
+                        weight_lines.append(f"| {sg['id']} | {prefixed_keys} |")
                 weight_info = "\n".join(weight_lines) if len(weight_lines) > 2 else "None (no weights)"
 
                 compose_user = (compose_template
@@ -428,6 +462,30 @@ async def main():
                 m = re.search(r"```(?:python)?\s*(.*?)```", composed, re.DOTALL)
                 if m:
                     composed_kernels = m.group(1).strip()
+                    # Inject correct _weights_path — prefer remapped weights if available
+                    real_weights_path = compose_weights_path or config["initial_solution"].replace("_initial.py", "_weights.pt")
+                    if Path(real_weights_path).exists():
+                        # Remove any existing _weights_path assignment (LLM may hallucinate paths)
+                        composed_kernels = re.sub(
+                            r'^_weights_path\s*=\s*.*$',
+                            f'_weights_path = {repr(str(real_weights_path))}',
+                            composed_kernels,
+                            flags=re.MULTILINE,
+                        )
+                        # Replace all torch.load("...any.pt"...) with torch.load(_weights_path, ...)
+                        composed_kernels = re.sub(
+                            r'torch\.load\(["\'][^"\']*\.pt["\']',
+                            'torch.load(_weights_path',
+                            composed_kernels,
+                        )
+                        # If _weights_path still isn't defined, prepend it after imports
+                        if '_weights_path' not in composed_kernels[:500]:
+                            composed_kernels = re.sub(
+                                r'(import torch.*\n)',
+                                f'\\1_weights_path = {repr(str(real_weights_path))}\n',
+                                composed_kernels,
+                                count=1,
+                            )
                     print(f"Composed kernel generated ({len(composed_kernels)} chars)")
                     # Use composed kernel as initial solution
                     initial_code = composed_kernels

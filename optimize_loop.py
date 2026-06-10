@@ -525,6 +525,27 @@ async def main_episodic():
                 m = re.search(r"```(?:python)?\s*(.*?)```", composed, re.DOTALL)
                 if m:
                     initial_code = m.group(1).strip()
+                    # Inject correct _weights_path — nuke any LLM-fabricated paths
+                    real_weights_path = config["initial_solution"].replace("_initial.py", "_weights.pt")
+                    if Path(real_weights_path).exists():
+                        initial_code = re.sub(
+                            r'^_weights_path\s*=\s*.*$',
+                            f'_weights_path = {repr(str(real_weights_path))}',
+                            initial_code,
+                            flags=re.MULTILINE,
+                        )
+                        initial_code = re.sub(
+                            r'torch\.load\(["\'][^"\']*\.pt["\']',
+                            'torch.load(_weights_path',
+                            initial_code,
+                        )
+                        if '_weights_path' not in initial_code[:500]:
+                            initial_code = re.sub(
+                                r'(import torch.*\n)',
+                                f'\\1_weights_path = {repr(str(real_weights_path))}\n',
+                                initial_code,
+                                count=1,
+                            )
                     print(f"Composed kernel generated ({len(initial_code)} chars)")
         except Exception as e:
             print(f"Fuser/Dispatch/Compose failed: {e}")
