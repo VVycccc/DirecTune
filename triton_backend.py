@@ -313,6 +313,11 @@ def main():
 
     device = cfg.get("device", "cuda")
 
+    # Fix random seed so reference and kernel generate matching weights
+    torch.manual_seed(42)
+    if device == "cuda":
+        torch.cuda.manual_seed_all(42)
+
     # Load weights if provided
     weights = None
     weights_path = cfg.get("weights_path")
@@ -408,6 +413,32 @@ def run_isolated_validation(
         # Ensure reference has standard imports (Fuser may omit them)
         if "import torch.nn.functional" not in reference_source:
             reference_source = "import torch\nimport torch.nn.functional as F\n" + reference_source
+        # Patch reference for L1 problems: torch.randn/zeros without device arg
+        # produce CPU tensors, but inputs are on CUDA → device mismatch.
+        # Wrap run() to capture device and patch randn/zeros calls.
+        if "def run(" in reference_source and "torch.randn(" in reference_source:
+            import re as _re
+            ref_lines = reference_source.split("\n")
+            new_lines = []
+            injected = False
+            for line in ref_lines:
+                new_lines.append(line)
+                if not injected and line.strip().startswith("def run("):
+                    # indent matching the def line
+                    indent = len(line) - len(line.lstrip())
+                    new_lines.append(" " * (indent + 4) + "_dev = x.device")
+                    injected = True
+            reference_source = "\n".join(new_lines)
+            reference_source = _re.sub(
+                r'torch\.randn\((\[[^\]]+\])\)',
+                r'torch.randn(\1, device=_dev)',
+                reference_source
+            )
+            reference_source = _re.sub(
+                r'torch\.zeros\((\d+)\)',
+                r'torch.zeros(\1, device=_dev)',
+                reference_source
+            )
         reference_path.write_text(reference_source)
         runner_path.write_text(_validation_script())
 
