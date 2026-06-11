@@ -101,7 +101,8 @@ main.py
 | `scripts/convert_kb_level2.py` | Level 2/3 转换：权重提取 + expanded reference | ~300 |
 | `scripts/convert_kb_level1.py` | Level 1 转换（flashinfer-bench → Problem JSON） | ~150 |
 | `scripts/batch_run.py` | 批量实验执行器 | ~90 |
-| `prompts/` | 9 个独立 .txt 模板，含 `{past_experiences_section}` / `{past_lessons_context}` 占位符 | — |
+| `fix_code_gen.py` | FixCodeGen 增量修复引擎（Search/Replace），4 级匹配降级 | ~290 |
+| `prompts/` | 12 个独立 .txt 模板（新增 conductor_v3.txt, fix_code_gen.txt） | — |
 
 **prompts 可变部分**：每个 prompt 独立一个 .txt，`{var}` 占位符。改 prompt 不需要改代码。
 
@@ -127,9 +128,26 @@ episodic:
 
 ## 关键设计决策
 
+### Generator v3（默认）：增强自愈闭环
+
+v3 在 v2 的 Designer→Coder→Conductor 基础上照搬 AKG 的生成前端：
+
+| 组件 | 文件 | 功能 |
+|------|------|------|
+| **codegen_router** | `generator.py:_extract_codegen_status` | Coder 输出后、Verifier 前检测 LLM 异常（截断/纯推理/内容过滤），跳过验证直接进 Conductor |
+| **taxonomy Conductor** | `prompts/conductor_v3.txt` | 0a/0b/A1/A2/B/B2 分类学 → JSON 输出 `{decision, suggestion}` |
+| **FixCodeGen** | `fix_code_gen.py` + `prompts/fix_code_gen.txt` | A1 局部错误时，search/replace 增量修复（4 级匹配降级），用 fast 模型 |
+| **安全网** | `_worker_v2` 内置 | total_steps ≤ 20, 单 agent 连续上限 3, 历史 5 次防重复 |
+
+修复路径：
+- **A1**（局部可定位）→ FixCodeGen 改 1-3 行 → 验证
+- **A2**（全局架构错）→ Coder 完全重写
+- **B**（环境问题）→ 放弃
+- **0a/0b**（LLM 输出异常）→ Coder 重写（缩短输出 / 避开触发词）
+
 ### Generator 正确性
 - **反 PyTorch 检测** (`triton_backend.py:anti_pytorch_check`): 22 个正则扫描生成的代码，发现 `torch.relu/matmul/nn.Module` 等即拒绝
-- **精炼循环**: 编译/运行错误反馈给 LLM 重试，默认最多 4 轮
+- **精炼循环**: v1/v2 完整重写，v3 含 FixCodeGen 增量修复路径
 - **Level 2+ 权重可见性**: 转换时提取 Model state_dict，expanded reference 中以具名变量暴露权重形状
 
 ### Level 2+ 的 Expanded Reference

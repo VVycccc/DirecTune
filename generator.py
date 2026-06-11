@@ -1,8 +1,9 @@
 """Multi-worker parallel kernel generation with refinement loop.
 
-Two modes:
+Three modes:
   - v1 (gen_mode="v1"): single LLM call + refinement (original)
-  - v2 (gen_mode="v2", default): Designer → Coder → Conductor (AKG-inspired)
+  - v2 (gen_mode="v2"): Designer → Coder → Conductor (AKG-inspired, algorithmic diagnosis)
+  - v3 (gen_mode="v3", default): enhanced v2 — taxonomy Conductor + FixCodeGen + codegen_router
 
 Borrowed and adapted from KernelAgent and AKG patterns.
 """
@@ -23,6 +24,10 @@ from triton_backend import (
     compile_triton,
     run_isolated_validation,
     validate_problem_shapes,
+)
+from fix_code_gen import (
+    fix_code_with_llm,
+    truncate_error_log,
 )
 
 
@@ -81,7 +86,76 @@ def _extract_ops_from_plan(plan: str) -> list[str]:
     return list(dict.fromkeys(ops))
 
 
+def _extract_codegen_status(metadata: dict) -> tuple[bool, str]:
+    """Check LLM response metadata for anomalies BEFORE verification.
+
+    Returns:
+        (codegen_invalid, reason) — reason is "0a_truncated", "0b_content_filtered",
+        "0a_reasoning_only", etc.
+    """
+    if metadata.get("content_filtered"):
+        return True, "0b_content_filtered"
+    truncated = metadata.get("truncated", False)
+    reasoning_only = metadata.get("reasoning_only", False)
+    if truncated and reasoning_only:
+        return True, "0a_truncated_reasoning_only"
+    if truncated:
+        return True, "0a_truncated"
+    if reasoning_only:
+        return True, "0a_reasoning_only"
+    return False, ""
+
+
+def _parse_conductor_decision(raw: str) -> tuple[str, str]:
+    """Parse Conductor JSON output. Returns (decision, suggestion).
+
+    Falls back to ("coder", raw_text) on parse failure.
+    """
+    text = raw.strip()
+    # Strip markdown code fence if present
+    if text.startswith("```"):
+        lines = text.split("\n")
+        if lines[-1].strip() == "```":
+            lines = lines[1:-1]
+        else:
+            lines = lines[1:]
+        text = "\n".join(lines).strip()
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return "coder", raw
+
+    decision = data.get("decision", "coder").strip().lower()
+    suggestion = data.get("suggestion", "")
+
+    if decision not in ("coder", "fix_code_gen", "finish"):
+        decision = "coder"
+
+    return decision, suggestion
+
+
+def _format_history(history: list[dict], last_n: int = 5) -> str:
+    """Format last N history entries for Conductor prompt."""
+    if not history:
+        return "(无历史尝试)"
+    lines = []
+    recent = history[-last_n:]
+    for i, h in enumerate(recent):
+        lines.append(f"### 尝试 #{i + 1}")
+        lines.append(f"**错误**: {h.get('error', '')[:300]}")
+        lines.append(f"**建议**: {h.get('suggestion', '')[:300]}")
+        lines.append("---")
+    lines.append("**重要提示**：如果相同错误模式已经出现多次，应选择 finish 而非继续重试。")
+    return "\n".join(lines)
+
+
 async def _chat(client, model, system, user, temperature=0.7, max_tokens=20000):
+    """Call LLM with retry. Returns (content, metadata) tuple.
+
+    metadata keys: finish_reason, content_len, reasoning_len, truncated,
+                   content_filtered, reasoning_only
+    """
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
@@ -95,12 +169,24 @@ async def _chat(client, model, system, user, temperature=0.7, max_tokens=20000):
                 max_tokens=max_tokens,
                 timeout=600,
             )
-            return resp.choices[0].message.content
+            choice = resp.choices[0]
+            content = choice.message.content
+            finish_reason = getattr(choice, "finish_reason", "") or ""
+            reasoning_content = getattr(choice.message, "reasoning_content", None) or ""
+            metadata = {
+                "finish_reason": finish_reason,
+                "content_len": len(content or ""),
+                "reasoning_len": len(reasoning_content),
+                "truncated": finish_reason == "length",
+                "content_filtered": finish_reason == "content_filter",
+                "reasoning_only": bool((not content) and reasoning_content),
+            }
+            return content, metadata
         except Exception:
             if attempt == 4:
-                return None
+                return None, {}
             await asyncio.sleep(2 ** attempt)
-    return None
+    return None, {}
 
 
 # ---------------------------------------------------------------------------
@@ -122,14 +208,22 @@ async def _worker_v2(
     rag_store=None,
     ops_hint: list[str] | None = None,
     weights: dict | None = None,
+    # v3 enhancement
+    v3_mode: bool = False,
+    conductor_v3_template: str = "",
+    fix_code_gen_template: str = "",
+    model_fast_cfg: dict | None = None,
 ) -> dict | None:
-    """AKG-inspired worker: Designer → Coder → (Conductor → Coder)* refinement."""
+    """AKG-inspired worker: Designer → Coder → (Conductor → Coder|FixCodeGen)* refinement.
+
+    v3_mode=True enables: taxonomy Conductor, FixCodeGen, codegen_router, safety nets.
+    """
     client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
     reference_source = _extract_expanded_reference(problem)
     model = model_cfg["model"]
 
     # ---- Step 1: Designer → algorithm sketch ----
-    sketch = await _chat(client, model, designer_system, designer_user, temperature)
+    sketch, _ = await _chat(client, model, designer_system, designer_user, temperature)
     if sketch is None:
         print(f"  [W{worker_id}] Designer LLM call failed")
         return None
@@ -153,12 +247,62 @@ async def _worker_v2(
         rag_examples=rag_text,
         kernel_code=baseline_code_fallback(problem),
     )
-    code = await _chat(client, model, coder_system, coder_user, temperature)
+    code, code_meta = await _chat(client, model, coder_system, coder_user, temperature)
     if code is None:
         return None
-    code = _extract_code(code)
+
+    # v3: codegen_router — detect LLM output anomalies before extraction
+    if v3_mode:
+        codegen_invalid, cg_reason = _extract_codegen_status(code_meta)
+        if codegen_invalid:
+            print(f"  [W{worker_id}] codegen_router: {cg_reason}, routing to Conductor")
+            # Build error text for 0a/0b diagnosis
+            if code_meta.get("content_filtered"):
+                error_text = f"[content_filtered] finish_reason=content_filter"
+            elif code_meta.get("reasoning_only"):
+                error_text = f"[reasoning_only] reasoning consumed all {code_meta.get('reasoning_len', 0)} tokens, no content generated"
+            else:
+                error_text = f"[truncated] finish_reason=length, content_len={code_meta.get('content_len', 0)}"
+            conductor_user = _render(
+                conductor_v3_template, sketch=sketch, code=code or "(no code — LLM output was empty)",
+                error=error_text, history="(无历史尝试)",
+            )
+            diagnosis, _ = await _chat(client, model, "", conductor_user, temperature=0.3)
+            if diagnosis is None:
+                return None
+            decision, suggestion = _parse_conductor_decision(diagnosis)
+            print(f"  [W{worker_id}] Conductor (0a/0b): decision={decision}")
+            # For 0a/0b, always route to coder with shorter-output suggestion
+            if decision == "finish":
+                return None
+            # Regenerate with suggestion
+            coder_refine_user = _render(
+                coder_user_template, sketch=sketch, rag_examples=rag_text,
+                kernel_code=baseline_code_fallback(problem),
+            )
+            coder_refine_user += f"\n\n# 上次失败诊断与修正建议\n{suggestion}"
+            new_code, _ = await _chat(client, model, coder_system, coder_refine_user, temperature=0.3)
+            if new_code:
+                extracted = _extract_code(new_code)
+                if extracted:
+                    code = extracted
+            if code is None:
+                return None
+        else:
+            code = _extract_code(code)
+    else:
+        code = _extract_code(code)
+
     if code is None:
         return None
+
+    # ---- Safety nets (v3 only) ----
+    total_steps = 0
+    max_total_steps = 20
+    max_repeat_agent = 3
+    consecutive_coder = 0
+    consecutive_fix = 0
+    history: list[dict] = []
 
     # ---- Step 4: Validate + Conductor-guided refinement ----
     for rnd in range(max_refinements + 1):
@@ -168,54 +312,44 @@ async def _worker_v2(
         # Anti-PyTorch check
         violation = anti_pytorch_check(code)
         if violation:
-            if rnd >= max_refinements:
+            if rnd >= max_refinements and not v3_mode:
                 return None
             error_text = f"[anti_pytorch_check] {violation}"
-            conductor_user = _render(
-                conductor_template, sketch=sketch, code=code,
-                error=error_text,
+            new_code = await _handle_failure(
+                worker_id, client, model, error_text, code, sketch, rag_text,
+                coder_system, coder_user_template, problem,
+                conductor_template, conductor_v3_template, fix_code_gen_template,
+                model_fast_cfg, v3_mode, history,
+                total_steps, max_total_steps,
+                consecutive_coder, consecutive_fix, max_repeat_agent,
             )
-            diagnosis = await _chat(client, model, "", conductor_user, temperature=0.3)
-            if diagnosis is None:
-                return None
-            coder_refine_user = _render(
-                coder_user_template,
-                sketch=sketch,
-                rag_examples=rag_text,
-                kernel_code=baseline_code_fallback(problem),
-            )
-            coder_refine_user += f"\n\n# 上次失败诊断与修正建议\n{diagnosis}"
-            new_code = await _chat(client, model, coder_system, coder_refine_user, temperature=0.3)
-            if new_code:
-                extracted = _extract_code(new_code)
-                if extracted:
-                    code = extracted
+            if new_code is None:
+                # Either gave up or finish decision
+                if v3_mode and total_steps >= max_total_steps:
+                    return None
+                continue
+            code = new_code
             continue
 
         # Compile
         fn, err = compile_triton(code)
         if fn is None:
-            if rnd >= max_refinements:
+            if rnd >= max_refinements and not v3_mode:
                 return None
-            conductor_user = _render(
-                conductor_template, sketch=sketch, code=code,
-                error=f"[compile_error] {err}",
+            error_text = f"[compile_error] {err}"
+            new_code = await _handle_failure(
+                worker_id, client, model, error_text, code, sketch, rag_text,
+                coder_system, coder_user_template, problem,
+                conductor_template, conductor_v3_template, fix_code_gen_template,
+                model_fast_cfg, v3_mode, history,
+                total_steps, max_total_steps,
+                consecutive_coder, consecutive_fix, max_repeat_agent,
             )
-            diagnosis = await _chat(client, model, "", conductor_user, temperature=0.3)
-            if diagnosis is None:
-                return None
-            coder_refine_user = _render(
-                coder_user_template,
-                sketch=sketch,
-                rag_examples=rag_text,
-                kernel_code=baseline_code_fallback(problem),
-            )
-            coder_refine_user += f"\n\n# 上次失败诊断与修正建议\n{diagnosis}"
-            new_code = await _chat(client, model, coder_system, coder_refine_user, temperature=0.3)
-            if new_code:
-                extracted = _extract_code(new_code)
-                if extracted:
-                    code = extracted
+            if new_code is None:
+                if v3_mode and total_steps >= max_total_steps:
+                    return None
+                continue
+            code = new_code
             continue
 
         # Validate
@@ -232,27 +366,22 @@ async def _worker_v2(
         if not validation.success:
             fail_msg = str(validation.details.get('message') or validation.stderr or validation.stdout)[:200]
             print(f"  [W{worker_id} r{rnd}] validation fail ({validation.failure_kind}): {fail_msg}")
-            if rnd >= max_refinements:
+            if rnd >= max_refinements and not v3_mode:
                 return None
-            conductor_user = _render(
-                conductor_template, sketch=sketch, code=code,
-                error=_validation_error_report("validation", validation),
+            error_text = _validation_error_report("validation", validation)
+            new_code = await _handle_failure(
+                worker_id, client, model, error_text, code, sketch, rag_text,
+                coder_system, coder_user_template, problem,
+                conductor_template, conductor_v3_template, fix_code_gen_template,
+                model_fast_cfg, v3_mode, history,
+                total_steps, max_total_steps,
+                consecutive_coder, consecutive_fix, max_repeat_agent,
             )
-            diagnosis = await _chat(client, model, "", conductor_user, temperature=0.3)
-            if diagnosis is None:
-                return None
-            coder_refine_user = _render(
-                coder_user_template,
-                sketch=sketch,
-                rag_examples=rag_text,
-                kernel_code=baseline_code_fallback(problem),
-            )
-            coder_refine_user += f"\n\n# 上次失败诊断与修正建议\n{diagnosis}"
-            new_code = await _chat(client, model, coder_system, coder_refine_user, temperature=0.3)
-            if new_code:
-                extracted = _extract_code(new_code)
-                if extracted:
-                    code = extracted
+            if new_code is None:
+                if v3_mode and total_steps >= max_total_steps:
+                    return None
+                continue
+            code = new_code
             continue
 
         # Success — benchmark
@@ -303,6 +432,132 @@ async def _worker_v2(
     return None
 
 
+async def _handle_failure(
+    worker_id: int,
+    client,
+    model: str,
+    error_text: str,
+    code: str,
+    sketch: str,
+    rag_text: str,
+    coder_system: str,
+    coder_user_template: str,
+    problem: Problem,
+    conductor_template: str,
+    conductor_v3_template: str,
+    fix_code_gen_template: str,
+    model_fast_cfg: dict | None,
+    v3_mode: bool,
+    history: list[dict],
+    total_steps: int,   # passed by value, caller reads back after
+    max_total_steps: int,
+    consecutive_coder: int,
+    consecutive_fix: int,
+    max_repeat_agent: int,
+) -> str | None:
+    """Unified failure handler. Returns new code, or None to give up."""
+    if not v3_mode:
+        # Original v2 behavior: algorithmic Conductor → always full Coder regeneration
+        conductor_user = _render(
+            conductor_template, sketch=sketch, code=code, error=error_text,
+        )
+        diagnosis, _ = await _chat(client, model, "", conductor_user, temperature=0.3)
+        if diagnosis is None:
+            return None
+        coder_refine_user = _render(
+            coder_user_template, sketch=sketch, rag_examples=rag_text,
+            kernel_code=baseline_code_fallback(problem),
+        )
+        coder_refine_user += f"\n\n# 上次失败诊断与修正建议\n{diagnosis}"
+        new_code, _ = await _chat(client, model, coder_system, coder_refine_user, temperature=0.3)
+        if new_code:
+            extracted = _extract_code(new_code)
+            if extracted:
+                return extracted
+        return code
+
+    # === v3 mode: taxonomy Conductor + FixCodeGen routing + safety nets ===
+
+    # Safety net: total steps
+    total_steps += 1
+    if total_steps > max_total_steps:
+        print(f"  [W{worker_id}] Max total steps ({max_total_steps}) reached, giving up")
+        return None
+
+    # Render Conductor_v3 prompt
+    history_text = _format_history(history, last_n=5)
+    conductor_user = _render(
+        conductor_v3_template, sketch=sketch, code=code,
+        error=truncate_error_log(error_text), history=history_text,
+    )
+    diagnosis, _ = await _chat(client, model, "", conductor_user, temperature=0.3)
+    if diagnosis is None:
+        return None
+
+    # Parse structured decision
+    decision, suggestion = _parse_conductor_decision(diagnosis)
+    print(f"  [W{worker_id}] Conductor: decision={decision}")
+
+    # Track history
+    history.append({
+        "code": code[:500],
+        "error": error_text[:500],
+        "suggestion": suggestion[:500],
+    })
+    if len(history) > 5:
+        history = history[-5:]
+
+    if decision == "finish":
+        print(f"  [W{worker_id}] Conductor decided FINISH: {suggestion[:120]}")
+        return None
+
+    if decision == "fix_code_gen":
+        # Check repeat limit
+        if consecutive_fix >= max_repeat_agent:
+            print(f"  [W{worker_id}] FixCodeGen repeated {max_repeat_agent} times, falling back to Coder")
+            decision = "coder"
+        else:
+            # Invoke FixCodeGen
+            fast_cfg = model_fast_cfg or {"url": client.base_url, "model": model, "api_key": client.api_key}
+            fix_client = AsyncOpenAI(base_url=fast_cfg["url"], api_key=fast_cfg["api_key"])
+            result = await fix_code_with_llm(
+                client=fix_client,
+                model=fast_cfg["model"],
+                fix_code_gen_template=fix_code_gen_template,
+                original_code=code,
+                error_log=truncate_error_log(error_text),
+                conductor_suggestion=suggestion,
+                temperature=0.1,
+            )
+            if result and result.success:
+                print(f"  [W{worker_id}] FixCodeGen: {result.applied_count} edits applied (levels={result.match_levels})")
+                return result.modified_code
+            else:
+                errs = result.errors if result else ["LLM call failed"]
+                print(f"  [W{worker_id}] FixCodeGen failed ({errs[0][:80] if errs else 'unknown'}), falling back to Coder")
+                decision = "coder"
+
+    if decision == "coder":
+        # Check repeat limit
+        if consecutive_coder >= max_repeat_agent:
+            print(f"  [W{worker_id}] Coder repeated {max_repeat_agent} times, giving up")
+            return None
+        # Full Coder regeneration with suggestion
+        coder_refine_user = _render(
+            coder_user_template, sketch=sketch, rag_examples=rag_text,
+            kernel_code=baseline_code_fallback(problem),
+        )
+        coder_refine_user += f"\n\n# 上次失败诊断与修正建议\n{suggestion}"
+        new_code, _ = await _chat(client, model, coder_system, coder_refine_user, temperature=0.3)
+        if new_code:
+            extracted = _extract_code(new_code)
+            if extracted:
+                return extracted
+        return code
+
+    return None
+
+
 def baseline_code_fallback(problem: Problem) -> str:
     """Return the reference source for prompt injection.
 
@@ -335,7 +590,7 @@ async def _worker_v3(
     model = model_cfg["model"]
 
     # Single LLM call to generate code
-    code = await _chat(client, model, system, user, temperature)
+    code, _ = await _chat(client, model, system, user, temperature)
     if code is None:
         return None
     code = _extract_code(code)
@@ -351,7 +606,7 @@ async def _worker_v3(
         if violation:
             if rnd >= max_refinements:
                 return None
-            new_code = await _chat(
+            new_code, _ = await _chat(
                 client, model, "",
                 f"你的代码触发了反 PyTorch 检测：{violation}\n请重写，不要调用任何 PyTorch 算子。只输出 ```python 代码块。",
                 temperature=0.3,
@@ -368,7 +623,7 @@ async def _worker_v3(
             if rnd >= max_refinements:
                 return None
             print(f"  [W{worker_id} r{rnd}] compile error: {err[:120]}")
-            new_code = await _chat(
+            new_code, _ = await _chat(
                 client, model, "",
                 f"编译失败：{err}\n请修复。只输出 ```python 代码块。",
                 temperature=0.3,
@@ -395,7 +650,7 @@ async def _worker_v3(
             print(f"  [W{worker_id} r{rnd}] validation fail ({validation.failure_kind}): {fail_msg}")
             if rnd >= max_refinements:
                 return None
-            new_code = await _chat(
+            new_code, _ = await _chat(
                 client, model, "",
                 f"验证失败：{fail_msg}\n请修复。只输出 ```python 代码块。",
                 temperature=0.3,
@@ -461,7 +716,7 @@ async def _worker(
     client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
     reference_source = _extract_expanded_reference(problem)
 
-    code = await _chat(client, model_cfg["model"], executor_system, executor_user, temperature)
+    code, _ = await _chat(client, model_cfg["model"], executor_system, executor_user, temperature)
     if code is None:
         return None
     code = _extract_code(code)
@@ -489,7 +744,7 @@ async def _worker(
                 ),
                 code=code,
             )
-            new_code = await _chat(client, model_cfg["model"], "", refine_user, temperature=0.3)
+            new_code, _ = await _chat(client, model_cfg["model"], "", refine_user, temperature=0.3)
             if new_code:
                 extracted = _extract_code(new_code)
                 if extracted:
@@ -513,7 +768,7 @@ async def _worker(
                 ),
                 code=code,
             )
-            new_code = await _chat(client, model_cfg["model"], "", refine_user, temperature=0.3)
+            new_code, _ = await _chat(client, model_cfg["model"], "", refine_user, temperature=0.3)
             if new_code:
                 extracted = _extract_code(new_code)
                 if extracted:
@@ -539,7 +794,7 @@ async def _worker(
                 error=_validation_error_report("validation", validation),
                 code=code,
             )
-            new_code = await _chat(client, model_cfg["model"], "", refine_user, temperature=0.3)
+            new_code, _ = await _chat(client, model_cfg["model"], "", refine_user, temperature=0.3)
             if new_code:
                 extracted = _extract_code(new_code)
                 if extracted:
@@ -624,13 +879,14 @@ async def generate_kernel(
         return await _generate_kernel_v2(
             problem, baseline_code, optimization_plan, config,
             prompt_dir, model_cfg, num_workers, max_refinements, temperature,
-            weights=weights,
+            weights=weights, enhanced=False,
         )
     else:
-        return await _generate_kernel_v3(
+        # v3 (default): enhanced v2 with taxonomy Conductor + FixCodeGen
+        return await _generate_kernel_v2(
             problem, baseline_code, optimization_plan, config,
             prompt_dir, model_cfg, num_workers, max_refinements, temperature,
-            weights=weights,
+            weights=weights, enhanced=True,
         )
 
 
@@ -687,8 +943,13 @@ async def _generate_kernel_v2(
     problem, baseline_code, optimization_plan, config,
     prompt_dir, model_cfg, num_workers, max_refinements, temperature,
     weights: dict | None = None,
+    enhanced: bool = False,
 ) -> dict | None:
-    """AKG-inspired Designer → Coder → Conductor path with RAG."""
+    """AKG-inspired Designer → Coder → Conductor path with RAG.
+
+    enhanced=True (v3 mode): taxonomy Conductor + FixCodeGen + codegen_router + safety nets.
+    """
+    mode_label = "v3" if enhanced else "v2"
 
     # Load prompts
     designer_system = _read(str(prompt_dir / "designer_system.txt"))
@@ -700,6 +961,21 @@ async def _generate_kernel_v2(
             coder_system = coder_system.replace("{triton_api_ref}", _read(str(ref_path)))
     coder_user_template = _read(str(prompt_dir / "coder_user.txt"))
     conductor_template = _read(str(prompt_dir / "conductor_diagnose.txt"))
+
+    # v3: load additional prompts
+    conductor_v3_template = ""
+    fix_code_gen_template = ""
+    model_fast_cfg = None
+    if enhanced:
+        v3_path = prompt_dir / "conductor_v3.txt"
+        if v3_path.exists():
+            conductor_v3_template = _read(str(v3_path))
+            print(f"[Generator {mode_label}] Loaded conductor_v3.txt ({len(conductor_v3_template)} chars)")
+        fcg_path = prompt_dir / "fix_code_gen.txt"
+        if fcg_path.exists():
+            fix_code_gen_template = _read(str(fcg_path))
+            print(f"[Generator {mode_label}] Loaded fix_code_gen.txt ({len(fix_code_gen_template)} chars)")
+        model_fast_cfg = config.get("model_fast") or model_cfg
 
     # RAG store
     rag_store = None
@@ -737,15 +1013,19 @@ async def _generate_kernel_v2(
             max_refinements, temperature,
             rag_store, ops_hint,
             weights=weights,
+            v3_mode=enhanced,
+            conductor_v3_template=conductor_v3_template,
+            fix_code_gen_template=fix_code_gen_template,
+            model_fast_cfg=model_fast_cfg,
         )
         for i in range(num_workers)
     ]
     results = await asyncio.gather(*tasks)
     for r in results:
         if r is not None:
-            print(f"[Generator v2] Worker {r['worker_id']} won in {r['refinement_rounds']} refinement rounds, latency={r['latency_ms']}")
+            print(f"[Generator {mode_label}] Worker {r['worker_id']} won in {r['refinement_rounds']} refinement rounds, latency={r['latency_ms']}")
             return r
-    print("[Generator v2] All workers failed")
+    print(f"[Generator {mode_label}] All workers failed")
     return None
 
 
