@@ -29,6 +29,8 @@ from fix_code_gen import (
     fix_code_with_llm,
     truncate_error_log,
 )
+from skill_loader import load_skills, get_skill_contents
+from code_checker import run_code_checker
 
 
 # ---------------------------------------------------------------------------
@@ -208,11 +210,13 @@ async def _worker_v2(
     rag_store=None,
     ops_hint: list[str] | None = None,
     weights: dict | None = None,
-    # v3 enhancement
+    # v3/v4 enhancement
     v3_mode: bool = False,
     conductor_v3_template: str = "",
     fix_code_gen_template: str = "",
     model_fast_cfg: dict | None = None,
+    skill_contents: str = "",
+    enable_code_checker: bool = True,
 ) -> dict | None:
     """AKG-inspired worker: Designer → Coder → (Conductor → Coder|FixCodeGen)* refinement.
 
@@ -240,14 +244,18 @@ async def _worker_v2(
         except Exception as e:
             print(f"  [W{worker_id}] RAG query failed: {e}")
 
-    # ---- Step 3: Coder → Triton code ----
+    # ---- Step 3: Coder → Triton code (v4: skill-aware) ----
+    effective_coder_system = coder_system
+    if v3_mode and skill_contents:
+        effective_coder_system = skill_contents + "\n\n---\n\n" + coder_system
+
     coder_user = _render(
         coder_user_template,
         sketch=sketch,
         rag_examples=rag_text,
         kernel_code=baseline_code_fallback(problem),
     )
-    code, code_meta = await _chat(client, model, coder_system, coder_user, temperature)
+    code, code_meta = await _chat(client, model, effective_coder_system, coder_user, temperature)
     if code is None:
         return None
 
@@ -317,19 +325,41 @@ async def _worker_v2(
             error_text = f"[anti_pytorch_check] {violation}"
             new_code = await _handle_failure(
                 worker_id, client, model, error_text, code, sketch, rag_text,
-                coder_system, coder_user_template, problem,
+                effective_coder_system, coder_user_template, problem,
                 conductor_template, conductor_v3_template, fix_code_gen_template,
                 model_fast_cfg, v3_mode, history,
                 total_steps, max_total_steps,
                 consecutive_coder, consecutive_fix, max_repeat_agent,
             )
             if new_code is None:
-                # Either gave up or finish decision
                 if v3_mode and total_steps >= max_total_steps:
                     return None
                 continue
             code = new_code
             continue
+
+        # v4: CodeChecker — static checks before GPU compilation
+        if v3_mode and enable_code_checker:
+            ck_ok, ck_msg = run_code_checker(code)
+            if not ck_ok:
+                if rnd >= max_refinements and not v3_mode:
+                    return None
+                print(f"  [W{worker_id} r{rnd}] CodeChecker fail: {ck_msg[:120]}")
+                error_text = ck_msg
+                new_code = await _handle_failure(
+                    worker_id, client, model, error_text, code, sketch, rag_text,
+                    effective_coder_system, coder_user_template, problem,
+                    conductor_template, conductor_v3_template, fix_code_gen_template,
+                    model_fast_cfg, v3_mode, history,
+                    total_steps, max_total_steps,
+                    consecutive_coder, consecutive_fix, max_repeat_agent,
+                )
+                if new_code is None:
+                    if v3_mode and total_steps >= max_total_steps:
+                        return None
+                    continue
+                code = new_code
+                continue
 
         # Compile
         fn, err = compile_triton(code)
@@ -339,7 +369,7 @@ async def _worker_v2(
             error_text = f"[compile_error] {err}"
             new_code = await _handle_failure(
                 worker_id, client, model, error_text, code, sketch, rag_text,
-                coder_system, coder_user_template, problem,
+                effective_coder_system, coder_user_template, problem,
                 conductor_template, conductor_v3_template, fix_code_gen_template,
                 model_fast_cfg, v3_mode, history,
                 total_steps, max_total_steps,
@@ -371,7 +401,7 @@ async def _worker_v2(
             error_text = _validation_error_report("validation", validation)
             new_code = await _handle_failure(
                 worker_id, client, model, error_text, code, sketch, rag_text,
-                coder_system, coder_user_template, problem,
+                effective_coder_system, coder_user_template, problem,
                 conductor_template, conductor_v3_template, fix_code_gen_template,
                 model_fast_cfg, v3_mode, history,
                 total_steps, max_total_steps,
@@ -962,10 +992,12 @@ async def _generate_kernel_v2(
     coder_user_template = _read(str(prompt_dir / "coder_user.txt"))
     conductor_template = _read(str(prompt_dir / "conductor_diagnose.txt"))
 
-    # v3: load additional prompts
+    # v3/v4: load additional prompts + skills
     conductor_v3_template = ""
     fix_code_gen_template = ""
     model_fast_cfg = None
+    skill_contents = ""
+    enable_code_checker = True
     if enhanced:
         v3_path = prompt_dir / "conductor_v3.txt"
         if v3_path.exists():
@@ -976,6 +1008,17 @@ async def _generate_kernel_v2(
             fix_code_gen_template = _read(str(fcg_path))
             print(f"[Generator {mode_label}] Loaded fix_code_gen.txt ({len(fix_code_gen_template)} chars)")
         model_fast_cfg = config.get("model_fast") or model_cfg
+
+        # v4: load skills
+        skill_dir = config.get("skill_dir", "skills")
+        if Path(skill_dir).exists():
+            try:
+                skills = load_skills(skill_dir)
+                skill_contents = get_skill_contents(skills)
+                print(f"[Generator {mode_label}] Loaded {len(skills)} skills ({len(skill_contents)} chars)")
+            except Exception as e:
+                print(f"[Generator {mode_label}] Skill loading skipped: {e}")
+        enable_code_checker = config.get("enable_code_checker", True)
 
     # RAG store
     rag_store = None
@@ -1017,6 +1060,8 @@ async def _generate_kernel_v2(
             conductor_v3_template=conductor_v3_template,
             fix_code_gen_template=fix_code_gen_template,
             model_fast_cfg=model_fast_cfg,
+            skill_contents=skill_contents,
+            enable_code_checker=enable_code_checker,
         )
         for i in range(num_workers)
     ]

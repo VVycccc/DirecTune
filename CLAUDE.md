@@ -102,7 +102,10 @@ main.py
 | `scripts/convert_kb_level1.py` | Level 1 转换（flashinfer-bench → Problem JSON） | ~150 |
 | `scripts/batch_run.py` | 批量实验执行器 | ~90 |
 | `fix_code_gen.py` | FixCodeGen 增量修复引擎（Search/Replace），4 级匹配降级 | ~290 |
-| `prompts/` | 12 个独立 .txt 模板（新增 conductor_v3.txt, fix_code_gen.txt） | — |
+| `skill_loader.py` | Skill 文件加载器，YAML frontmatter 解析 + 按类别拼接 | ~80 |
+| `code_checker.py` | 静态代码检查（ast/compile/imports/中文残留）| ~120 |
+| `skills/` | AKG triton-cuda skill 文件（5 个，74KB）：fundamentals/patterns/operators/examples/debugging | — |
+| `prompts/` | 12 个独立 .txt 模板 | — |
 
 **prompts 可变部分**：每个 prompt 独立一个 .txt，`{var}` 占位符。改 prompt 不需要改代码。
 
