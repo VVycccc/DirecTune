@@ -1,0 +1,17 @@
+请为以下算子生成 Triton kernel。
+
+# 实现方案
+{optimization_plan}
+
+# 参考实现（PyTorch，用于理解输入输出接口）
+```python
+{kernel_code}
+```
+
+# 可参考的相似实现
+{rag_examples}
+
+# 附加上下文
+{extra_context}
+
+直接输出一个 ```python 代码块，包含 @triton.jit kernel 和 def run() 入口。不要输出任何其他文字。

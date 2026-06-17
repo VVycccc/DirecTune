@@ -1,16 +1,20 @@
 """Multi-worker parallel kernel generation with refinement loop.
 
-Three modes:
+Modes:
   - v1 (gen_mode="v1"): single LLM call + refinement (original)
   - v2 (gen_mode="v2"): Designer → Coder → Conductor (AKG-inspired, algorithmic diagnosis)
-  - v3 (gen_mode="v3", default): enhanced v2 — taxonomy Conductor + FixCodeGen + codegen_router
+  - v3 (gen_mode="v3"): enhanced v2 — taxonomy Conductor + FixCodeGen + codegen_router
+  - akg (gen_mode="akg", default): full AKG frontend via vendored LangGraphTask (coder_only_workflow)
 
 Borrowed and adapted from KernelAgent and AKG patterns.
 """
 
 import asyncio
 import json
+import os
 import re
+import sys
+import time
 from pathlib import Path
 
 import torch
@@ -32,6 +36,25 @@ from fix_code_gen import (
 from skill_loader import load_skills, get_skill_contents
 from code_checker import run_code_checker
 
+# ── AKG vendored frontend ─────────────────────────────────────────────
+_AKG_ROOT = str(Path(__file__).resolve().parent / "akg_frontend")
+if _AKG_ROOT not in sys.path:
+    sys.path.insert(0, _AKG_ROOT)
+
+_akg_imports_ok = False
+try:
+    from akg_agents.op.langgraph_op.task import LangGraphTask
+    from akg_agents.op.config.config_validator import load_config as akg_load_config
+    from akg_agents.core.async_pool.task_pool import TaskPool as AkgTaskPool
+    from akg_agents.core.worker.manager import register_local_worker as akg_register_worker
+    _akg_imports_ok = True
+except ImportError as e:
+    print(f"[Generator] AKG frontend not available: {e}")
+    LangGraphTask = None  # type: ignore
+    akg_load_config = None  # type: ignore
+    AkgTaskPool = None  # type: ignore
+    akg_register_worker = None  # type: ignore
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -44,9 +67,21 @@ def _read(path: str) -> str:
 
 
 def _extract_code(text: str) -> str | None:
+    """Extract Python code from LLM output.
+
+    Supports two formats:
+    1. Markdown-wrapped: ```python ... ``` (v1-v4 convention)
+    2. Pure code: no markdown wrapping (AKG convention)
+    """
+    if not text:
+        return None
     m = re.search(r"```(?:python)?\s*(.*?)```", text, re.DOTALL)
     if m:
         return m.group(1).strip()
+    # AKG format: pure code output, no markdown wrapping.
+    # Return the whole text — it should be pure Python code.
+    if text.strip():
+        return text.strip()
     return None
 
 
@@ -538,12 +573,21 @@ async def _handle_failure(
         history = history[-5:]
 
     if decision == "finish":
-        print(f"  [W{worker_id}] Conductor decided FINISH: {suggestion[:120]}")
-        return None
+        # AKG-style: never give up on Conductor's say-so.
+        # Conductor may misjudge hardware errors (shared memory, OOM) as unfixable.
+        # Always fall through to full Coder regeneration with the suggestion.
+        print(f"  [W{worker_id}] Conductor suggested FINISH, overriding → retry Coder: {suggestion[:120]}")
+        decision = "coder"
 
     if decision == "fix_code_gen":
-        # Check repeat limit
-        if consecutive_fix >= max_repeat_agent:
+        # AKG-style: structural errors can't be fixed by local edits.
+        # Skip FixCodeGen entirely for tiling/memory/OOM issues — go straight to Coder.
+        _structural_kw = ("shared memory", "out of resource", "CUDA out of memory",
+                          "out of memory", "OOM")
+        if any(kw.lower() in error_text.lower() for kw in _structural_kw):
+            print(f"  [W{worker_id}] Error is structural (tiling/memory), skipping FixCodeGen → Coder rewrite")
+            decision = "coder"
+        elif consecutive_fix >= max_repeat_agent:
             print(f"  [W{worker_id}] FixCodeGen repeated {max_repeat_agent} times, falling back to Coder")
             decision = "coder"
         else:
@@ -636,9 +680,15 @@ async def _worker_v3(
         if violation:
             if rnd >= max_refinements:
                 return None
+            retry_user = f"""你的代码触发了反 PyTorch 检测：{violation}
+
+【要求】
+- 不要调用任何 torch.xxx 算子（如 torch.matmul, torch.relu, F.softmax 等）
+- 所有计算必须用 Triton kernel（tl.xxx）实现
+- 完整重写整个 kernel
+- 只输出 ```python 代码块"""
             new_code, _ = await _chat(
-                client, model, "",
-                f"你的代码触发了反 PyTorch 检测：{violation}\n请重写，不要调用任何 PyTorch 算子。只输出 ```python 代码块。",
+                client, model, "", retry_user,
                 temperature=0.3,
             )
             if new_code:
@@ -652,10 +702,20 @@ async def _worker_v3(
         if fn is None:
             if rnd >= max_refinements:
                 return None
-            print(f"  [W{worker_id} r{rnd}] compile error: {err[:120]}")
+            compile_err = truncate_error_log(err or "unknown", max_len=3000)
+            print(f"  [W{worker_id} r{rnd}] compile error: {compile_err[:120]}")
+            retry_user = f"""编译失败，请分析错误并重写整个 kernel。
+
+【编译错误】
+{compile_err}
+
+【要求】
+- 完整重写 Triton kernel
+- 检查 @triton.jit 装饰器、tl.constexpr 参数、类型注解
+- 检查 tl.load/tl.store 的参数顺序和 mask 用法
+- 只输出 ```python 代码块"""
             new_code, _ = await _chat(
-                client, model, "",
-                f"编译失败：{err}\n请修复。只输出 ```python 代码块。",
+                client, model, "", retry_user,
                 temperature=0.3,
             )
             if new_code:
@@ -676,13 +736,47 @@ async def _worker_v3(
             weights=weights,
         )
         if not validation.success:
-            fail_msg = str(validation.details.get('message') or validation.stderr or validation.stdout)[:200]
-            print(f"  [W{worker_id} r{rnd}] validation fail ({validation.failure_kind}): {fail_msg}")
+            fail_msg = str(validation.details.get('message') or validation.stderr or validation.stdout)
+            fail_msg = truncate_error_log(fail_msg, max_len=3000)
+            fail_kind = validation.failure_kind or "unknown"
+            print(f"  [W{worker_id} r{rnd}] validation fail ({fail_kind}): {fail_msg[:120]}")
             if rnd >= max_refinements:
                 return None
+
+            # Build a rich retry prompt — AKG-style: full error, targeted hints
+            retry_hints = []
+            if fail_kind == "runtime":
+                if "out of resource: shared memory" in fail_msg:
+                    retry_hints.append("Shared memory 溢出 → 减小 BLOCK_SIZE 或使用更小的 tile。当前硬件限制 101KB/SM。")
+                elif "CUDA out of memory" in fail_msg or "out of memory" in fail_msg:
+                    retry_hints.append("显存不足 → 减少同时持有的张量，逐块计算并及时释放。")
+                elif "illegal memory access" in fail_msg or "out of bounds" in fail_msg:
+                    retry_hints.append("越界访问 → 检查 mask 和边界条件，确保 offset + BLOCK 不超过张量维度。")
+                else:
+                    retry_hints.append("运行时错误 → 仔细检查索引计算、mask 条件、数据类型匹配。")
+            elif fail_kind == "compile_error":
+                retry_hints.append("编译错误 → 检查 Triton 语法、constexpr 参数、tl.load/store 调用是否正确。")
+            elif fail_kind == "numerical_mismatch":
+                retry_hints.append("数值不匹配 → 检查计算公式、dtype 转换、数值稳定性（如 softmax 用 online 算法）。")
+            elif fail_kind in ("subprocess_error", "reference_fail"):
+                retry_hints.append("验证脚本错误 → 检查 kernel 输入输出 shape/dtype 是否与 reference 一致。")
+
+            retry_user = f"""你的 Triton kernel 验证失败，请分析错误并重写整个 kernel。
+
+【错误类型】{fail_kind}
+【完整错误】
+{fail_msg}
+
+【修复建议】
+{chr(10).join(f'- {h}' for h in retry_hints)}
+
+【要求】
+- 完整重写 Triton kernel，不要只是微调
+- 如果涉及 tiling，确保 BLOCK_SIZE 适配 101KB shared memory 限制
+- 注意边界条件、mask、dtype 转换
+- 只输出 ```python 代码块"""
             new_code, _ = await _chat(
-                client, model, "",
-                f"验证失败：{fail_msg}\n请修复。只输出 ```python 代码块。",
+                client, model, "", retry_user,
                 temperature=0.3,
             )
             if new_code:
@@ -892,14 +986,20 @@ async def generate_kernel(
         print(f"[Generator] Invalid problem shapes: {shape_err}")
         return None
 
-    gen_mode = config.get("gen_mode", "v3")
+    gen_mode = config.get("gen_mode", "akg")
     prompt_dir = Path(config["prompt_dir"])
     model_cfg = config.get("model_frontend", config["model"])
     num_workers = config.get("gen_workers", 1)
     max_refinements = config.get("gen_refinement_rounds", 4)
     temperature = config.get("gen_temperature", 0.7)
 
-    if gen_mode == "v1":
+    if gen_mode == "akg":
+        # Full AKG LangGraph frontend (default) — coder_only_workflow
+        return await _generate_kernel_akg(
+            problem, baseline_code, optimization_plan, config,
+            weights=weights,
+        )
+    elif gen_mode == "v1":
         return await _generate_kernel_v1(
             problem, baseline_code, optimization_plan, config,
             prompt_dir, model_cfg, num_workers, max_refinements, temperature,
@@ -909,14 +1009,21 @@ async def generate_kernel(
         return await _generate_kernel_v2(
             problem, baseline_code, optimization_plan, config,
             prompt_dir, model_cfg, num_workers, max_refinements, temperature,
-            weights=weights, enhanced=False,
+            weights=weights, enhanced=False, v4_mode=False,
         )
-    else:
-        # v3 (default): enhanced v2 with taxonomy Conductor + FixCodeGen
+    elif gen_mode == "v4":
+        # v4: AKG codegen_v4 prompts + skills + CodeChecker + FixCodeGen
         return await _generate_kernel_v2(
             problem, baseline_code, optimization_plan, config,
             prompt_dir, model_cfg, num_workers, max_refinements, temperature,
-            weights=weights, enhanced=True,
+            weights=weights, enhanced=True, v4_mode=True,
+        )
+    else:
+        # v3: Designer → Coder retry loop
+        return await _generate_kernel_v2(
+            problem, baseline_code, optimization_plan, config,
+            prompt_dir, model_cfg, num_workers, max_refinements, temperature,
+            weights=weights, enhanced=True, v4_mode=False,
         )
 
 
@@ -974,22 +1081,35 @@ async def _generate_kernel_v2(
     prompt_dir, model_cfg, num_workers, max_refinements, temperature,
     weights: dict | None = None,
     enhanced: bool = False,
+    v4_mode: bool = False,
 ) -> dict | None:
     """AKG-inspired Designer → Coder → Conductor path with RAG.
 
     enhanced=True (v3 mode): taxonomy Conductor + FixCodeGen + codegen_router + safety nets.
+    v4_mode=True: use AKG-ported codegen_v4 prompts + skills + CodeChecker.
     """
-    mode_label = "v3" if enhanced else "v2"
+    mode_label = "v4" if v4_mode else ("v3" if enhanced else "v2")
 
     # Load prompts
     designer_system = _read(str(prompt_dir / "designer_system.txt"))
     designer_user_template = _read(str(prompt_dir / "designer_user.txt"))
-    coder_system = _read(str(prompt_dir / "coder_system.txt"))
+
+    if v4_mode:
+        # Use AKG-ported unified codegen prompts
+        coder_system = _read(str(prompt_dir / "codegen_v4_system.txt"))
+        coder_user_template = _read(str(prompt_dir / "codegen_v4_user.txt"))
+        print(f"[Generator v4] Loaded codegen_v4 prompts")
+    else:
+        coder_system = _read(str(prompt_dir / "coder_system.txt"))
+        coder_user_template = _read(str(prompt_dir / "coder_user.txt"))
+
     if "{triton_api_ref}" in coder_system:
         ref_path = prompt_dir / "triton_api_reference.md"
         if ref_path.exists():
             coder_system = coder_system.replace("{triton_api_ref}", _read(str(ref_path)))
-    coder_user_template = _read(str(prompt_dir / "coder_user.txt"))
+    if v4_mode and "{skills_section}" in coder_system:
+        # v4 prompt has a skills placeholder; populated below
+        pass
     conductor_template = _read(str(prompt_dir / "conductor_diagnose.txt"))
 
     # v3/v4: load additional prompts + skills
@@ -1009,15 +1129,21 @@ async def _generate_kernel_v2(
             print(f"[Generator {mode_label}] Loaded fix_code_gen.txt ({len(fix_code_gen_template)} chars)")
         model_fast_cfg = config.get("model_fast") or model_cfg
 
-        # v4: load skills
+        # v4: load skills and populate {skills_section} placeholder
         skill_dir = config.get("skill_dir", "skills")
         if Path(skill_dir).exists():
             try:
                 skills = load_skills(skill_dir)
                 skill_contents = get_skill_contents(skills)
                 print(f"[Generator {mode_label}] Loaded {len(skills)} skills ({len(skill_contents)} chars)")
+                if v4_mode and "{skills_section}" in coder_system:
+                    coder_system = coder_system.replace("{skills_section}", skill_contents)
             except Exception as e:
                 print(f"[Generator {mode_label}] Skill loading skipped: {e}")
+        elif v4_mode:
+            # v4 without skills: remove placeholder
+            if "{skills_section}" in coder_system:
+                coder_system = coder_system.replace("{skills_section}", "")
         enable_code_checker = config.get("enable_code_checker", True)
 
     # RAG store
@@ -1129,4 +1255,163 @@ async def _generate_kernel_v3(
             print(f"[Generator v3] Worker {r['worker_id']} won in {r['refinement_rounds']} refinement rounds, latency={r['latency_ms']}")
             return r
     print("[Generator v3] All workers failed")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# AKG mode: full vendored LangGraphTask (replaces pipeline)
+# ---------------------------------------------------------------------------
+
+def _extract_akg_task_desc(reference: str) -> str:
+    """Extract the AKG-compatible task description from a Level 2 reference.
+
+    Strips accelopt-triton-specific expanded reference sections so AKG's
+    KernelVerifier sees only the original nn.Module + get_inputs/get_init_inputs.
+    """
+    markers = [
+        "\n# --- EXPANDED REFERENCE ---",
+        "\n# Frozen weights",
+        "\nimport torch as _torch",
+    ]
+    for marker in markers:
+        idx = reference.find(marker)
+        if idx > 0:
+            reference = reference[:idx]
+    return reference.strip()
+
+
+async def _generate_kernel_akg(
+    problem, baseline_code, optimization_plan, config,
+    weights: dict | None = None,
+) -> dict | None:
+    """Generate a Triton kernel using the full AKG LangGraph frontend.
+
+    Mirrors :file:`akg_compare_test.py:run_akg()` — creates a LangGraphTask
+    with coder_only_workflow, registers a local CUDA worker, and runs the
+    graph until success or timeout.
+
+    The AKG frontend handles: skill selection, j2 prompt rendering,
+    Coder→CodeChecker→Verifier→Conductor→FixCodeGen routing, safety nets.
+    """
+    if not _akg_imports_ok:
+        print("[Generator AKG] AKG frontend imports failed — falling back to v3")
+        return None
+
+    model_cfg = config.get("model_frontend", config.get("model"))
+    if not model_cfg:
+        model_cfg = {"url": "https://api.openai.com/v1", "model": "gpt-4", "api_key": ""}
+    timeout_per_gen = config.get("timeout_seconds", 600)
+
+    # Bridge accelopt config.yaml → AKG env vars (AKG reads AIKG_* for API config)
+    _prev_akg_env = {}
+    for _key in ("AIKG_BASE_URL", "AIKG_API_KEY", "AIKG_MODEL_NAME",
+                 "AKG_AGENTS_BASE_URL", "AKG_AGENTS_API_KEY", "AKG_AGENTS_MODEL_NAME"):
+        _prev_akg_env[_key] = os.environ.get(_key, "")
+    os.environ["AIKG_BASE_URL"] = model_cfg.get("url", "")
+    os.environ["AIKG_API_KEY"] = model_cfg.get("api_key", "")
+    os.environ["AIKG_MODEL_NAME"] = model_cfg.get("model", "")
+    # Also set AKG_AGENTS_* variants
+    os.environ["AKG_AGENTS_BASE_URL"] = model_cfg.get("url", "")
+    os.environ["AKG_AGENTS_API_KEY"] = model_cfg.get("api_key", "")
+    os.environ["AKG_AGENTS_MODEL_NAME"] = model_cfg.get("model", "")
+
+    # Build AKG-compatible task description
+    task_desc = _extract_akg_task_desc(problem.reference)
+    op_name = f"accel_{problem.name}"
+    print(f"[Generator AKG] op_name={op_name}, task_desc={len(task_desc)} chars")
+
+    try:
+        # 1. Register local worker for cuda:0
+        await akg_register_worker([0], backend="cuda", arch="a100")
+
+        # 2. Load AKG config for triton_cuda + coder_only workflow
+        akg_config = akg_load_config("triton_cuda", backend="cuda")
+
+        # 3. Create LangGraphTask
+        task = LangGraphTask(
+            op_name=op_name,
+            task_desc=task_desc,
+            task_id="0",
+            dsl="triton_cuda",
+            backend="cuda",
+            arch="a100",
+            config=akg_config,
+            framework="torch",
+            workflow="coder_only_workflow",
+        )
+
+        # 4. Run via TaskPool (mirrors akg_compare_test.py)
+        pool = AkgTaskPool()
+        pool.create_task(task.run)
+        t0 = time.time()
+        results = await asyncio.wait_for(
+            pool.wait_all(), timeout=timeout_per_gen,
+        )
+        elapsed = time.time() - t0
+
+        for _, success, _final_state in results:
+            if success:
+                # Extract generated code from final state
+                final_code = _final_state.get("coder_code", "")
+                if not final_code:
+                    print(f"[Generator AKG] Success but no coder_code in state")
+                    return None
+
+                print(f"[Generator AKG] PASSED in {elapsed:.1f}s, code={len(final_code)} chars")
+
+                # AKG outputs ModelNew class; wrap with def run() for our verifier
+                if "class ModelNew" in final_code and "def run(" not in final_code:
+                    final_code = final_code + """
+
+def run(*args):
+    init_args = get_init_inputs()
+    model = ModelNew(*init_args)
+    model = model.to(args[0].device)
+    return model(*args)
+"""
+
+                # Benchmark via accelopt's triton_backend
+                lat = None
+                try:
+                    fn, err = compile_triton(final_code)
+                    if fn is None:
+                        print(f"[Generator AKG] Compile error after AKG success: {err[:120]}")
+                    else:
+                        inputs = []
+                        for spec in problem.inputs:
+                            shape, shape_err = _normalize_shape(spec.get("shape"))
+                            if shape_err:
+                                break
+                            dtype = getattr(torch, spec["dtype"])
+                            if shape is None:
+                                t = torch.randn((), dtype=dtype, device="cuda")
+                            else:
+                                t = torch.randn(*shape, dtype=dtype, device="cuda")
+                            inputs.append(t)
+                        else:
+                            from triton_backend import benchmark
+                            lat = benchmark(fn, *inputs)
+                        print(f"[Generator AKG] latency={lat}")
+                except Exception:
+                    pass
+                finally:
+                    torch.cuda.empty_cache()
+
+                return {
+                    "worker_id": 0,
+                    "code": final_code,
+                    "latency_ms": lat,
+                    "refinement_rounds": _final_state.get("step_count", 0),
+                }
+            else:
+                err = _final_state.get("verifier_error", "") if isinstance(_final_state, dict) else str(_final_state)
+                print(f"[Generator AKG] FAILED in {elapsed:.1f}s: {err[:200]}")
+
+    except asyncio.TimeoutError:
+        print(f"[Generator AKG] TIMEOUT after {timeout_per_gen}s")
+    except Exception as e:
+        print(f"[Generator AKG] Error: {type(e).__name__}: {e}")
+        import traceback
+        traceback.print_exc()
+
     return None

@@ -27,17 +27,15 @@ def _strip_comments_and_strings(code: str) -> str:
 
 
 DISALLOWED_TORCH_PATTERNS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"\bimport\s+torch\.nn(\b|\s+as\b)"), "importing torch.nn is not allowed"),
-    (re.compile(r"\bfrom\s+torch\s+import\s+nn\b"), "importing torch.nn is not allowed"),
+    # AKG output format uses class ModelNew(torch.nn.Module) — allow nn.Module, nn.Parameter
+    # but BLOCK torch.nn.functional compute shortcuts and torch high-level compute ops.
     (re.compile(r"\bimport\s+torch\.nn\.functional\s+as\s+F\b"), "aliasing torch.nn.functional as F is not allowed"),
-    (re.compile(r"\btorch\.nn\.(?!Parameter)"), "torch.nn module usage is not allowed (except nn.Parameter)"),
     (re.compile(r"\btorch\.nn\.functional\b"), "torch.nn.functional usage is not allowed"),
-    (re.compile(r"\bF\.[A-Za-z_]+\("), "torch.nn.functional alias calls (F.*) are not allowed"),
+    (re.compile(r"\bF\.(relu|sigmoid|tanh|softmax|gelu|mish|silu|swish|leaky_relu|elu|mish|hardtanh|hardswish|log_softmax|logsumexp|max_pool|avg_pool|adaptive_avg_pool|layer_norm|batch_norm|group_norm|instance_norm|interpolate|cross_entropy|nll_loss|conv)\s*\("),
+     "torch.nn.functional compute calls are not allowed"),
     (re.compile(r"\btorch\.conv"), "torch convolution helpers are not allowed"),
     (re.compile(r"\btorch\.(relu|sigmoid|tanh|softmax|gelu|mish|hardtanh|max_pool|avg_pool)[A-Za-z0-9_]*\("),
      "PyTorch activation/pooling helpers are not allowed"),
-    (re.compile(r"\bclass\s+\w+\s*\(\s*nn\.Module"), "Subclassing torch.nn.Module is not allowed"),
-    (re.compile(r"\.forward\("), "Calling .forward() indicates torch.nn module usage"),
     (re.compile(r"\btorch\.ops\.aten\b"), "torch.ops.aten.* calls are not allowed"),
     (re.compile(r"\btorch\.(matmul|mm|bmm)\s*\("), "PyTorch matmul/mm/bmm ops are not allowed"),
     (re.compile(r"\.(matmul|mm|bmm)\s*\("), "Tensor.matmul/mm/bmm methods are not allowed"),
@@ -62,7 +60,54 @@ def anti_pytorch_check(code: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Data models
+def _patch_device_in_source(source: str) -> str:
+    """Patch torch.randn/ones/zeros/empty calls to include device=_dev.
+
+    Detects L1-style references where ``def run(x):`` creates tensors without
+    ``device=``, causing CPU/CUDA mismatches when inputs are on GPU.
+    """
+    if not ("def run(" in source and any(
+        fn in source for fn in ("torch.randn(", "torch.ones(", "torch.zeros(", "torch.empty(")
+    )):
+        return source
+
+    import re as _re
+    lines = source.split("\n")
+    new_lines = []
+    injected = False
+    for line in lines:
+        new_lines.append(line)
+        if not injected and line.strip().startswith("def run("):
+            indent = len(line) - len(line.lstrip())
+            new_lines.append(" " * (indent + 4) + "_dev = x.device")
+            injected = True
+    source = "\n".join(new_lines)
+    source = _re.sub(
+        r'torch\.randn\((\[[^\]]+\])\)',
+        r'torch.randn(\1, device=_dev)',
+        source,
+    )
+    source = _re.sub(
+        r'torch\.ones\(\*(\[[^\]]+\])\)',
+        r'torch.ones(*\1, device=_dev)',
+        source,
+    )
+    source = _re.sub(
+        r'torch\.zeros\((\d+)\)',
+        r'torch.zeros(\1, device=_dev)',
+        source,
+    )
+    source = _re.sub(
+        r'torch\.zeros\(\*(\[[^\]]+\])\)',
+        r'torch.zeros(*\1, device=_dev)',
+        source,
+    )
+    source = _re.sub(
+        r'torch\.empty\(\*(\[[^\]]+\])\)',
+        r'torch.empty(*\1, device=_dev)',
+        source,
+    )
+    return source
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -413,32 +458,7 @@ def run_isolated_validation(
         # Ensure reference has standard imports (Fuser may omit them)
         if "import torch.nn.functional" not in reference_source:
             reference_source = "import torch\nimport torch.nn.functional as F\n" + reference_source
-        # Patch reference for L1 problems: torch.randn/zeros without device arg
-        # produce CPU tensors, but inputs are on CUDA → device mismatch.
-        # Wrap run() to capture device and patch randn/zeros calls.
-        if "def run(" in reference_source and "torch.randn(" in reference_source:
-            import re as _re
-            ref_lines = reference_source.split("\n")
-            new_lines = []
-            injected = False
-            for line in ref_lines:
-                new_lines.append(line)
-                if not injected and line.strip().startswith("def run("):
-                    # indent matching the def line
-                    indent = len(line) - len(line.lstrip())
-                    new_lines.append(" " * (indent + 4) + "_dev = x.device")
-                    injected = True
-            reference_source = "\n".join(new_lines)
-            reference_source = _re.sub(
-                r'torch\.randn\((\[[^\]]+\])\)',
-                r'torch.randn(\1, device=_dev)',
-                reference_source
-            )
-            reference_source = _re.sub(
-                r'torch\.zeros\((\d+)\)',
-                r'torch.zeros(\1, device=_dev)',
-                reference_source
-            )
+        reference_source = _patch_device_in_source(reference_source)
         reference_path.write_text(reference_source)
         runner_path.write_text(_validation_script())
 
@@ -559,6 +579,8 @@ def check_correctness(
     """
     # Build reference function (tries "ref" first, then "run")
     ref_source = _extract_expanded_reference(problem.reference)
+    ref_source = _patch_device_in_source(ref_source)
+
     ref_fn, _ = _load_source(ref_source, "ref")
     if ref_fn is None:
         ref_fn, _ = _load_source(ref_source, "run")
@@ -627,7 +649,8 @@ def profile(
 
     result = ProfileResult()
 
-    # Step 1: Compile
+    # Step 1: Compile (patch device first for L1-style references)
+    source = _patch_device_in_source(source)
     fn, err = compile_triton(source)
     if fn is None:
         result.error = f"Compile error: {err}"

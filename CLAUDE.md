@@ -70,7 +70,8 @@ main.py
  │   └─ Level 2+ (有 nn.Module) → Fuser → Dispatch → Compose → Search
  │
  ├─ fuser.py       # 阶段1: LLM 分析 PyTorch Model → 提取可融合子图 JSON
- ├─ generator.py   # 阶段2: 多 Worker asyncio 竞速 + 精炼循环 → 验证过的 Triton
+ ├─ generator.py   # 阶段2: 全量 AKG 前端 → LangGraphTask (coder_only_workflow)
+ │   └─ akg_frontend/  # Vendored AKG akg_agents 包 (350 py, 6.9M)
  └─ search.py      # 阶段3: Beam Search (Planner/Executor/Summarizer) → 加速
       │
       └─ optimize_loop.py  # [opt-in] Episodic 外循环
@@ -78,6 +79,14 @@ main.py
            ├─ episode_store.py   # 持久化 lessons + champion + plateau 检测
            └─ 跨 episode 经验蒸馏 → steering next episode
 ```
+
+**Generator（v5 — AKG 全量移植）**:
+- `gen_mode: "akg"`（默认）：vendor AKG 的完整 LangGraph 生成前端
+- 自包含：`akg_frontend/` 含完整 `akg_agents` 包，无需外部 AKG 仓库
+- 工作流：Coder → CodeChecker → Verifier → Conductor → FixCodeGen/Coder/finish
+- Skill 系统：AKG 的分层 skill 选择（fundamental → guide → example → case）
+- API 桥接：`config.yaml` 的 `model_frontend` → 自动映射到 AKG 环境变量
+- 兜底：v1/v2/v3/v4 路径保留，通过 `gen_mode` 切换
 
 **Episodic 外循环**（借鉴 auto-gpu-kernel 的设计）:
 - 把每次 Search 视为一个短 episode，重复多次
@@ -90,22 +99,15 @@ main.py
 
 | 文件 | 职责 | 行数 |
 |------|------|------|
-| `main.py` | 入口，自动路由 Level 1/2/3，包含可复用 `run_search_episode()` | ~320 |
+| `main.py` | 入口，自动路由 Level 1/2/3，包含可复用 `run_search_episode()` | ~570 |
 | `fuser.py` | 子图分解（1次 LLM 调用） | ~90 |
-| `generator.py` | 多 Worker 竞速生成 + 精炼 | ~250 |
-| `agents.py` | Planner/Executor/Summarizer LLM agent，支持 persistent_lessons | ~400 |
+| `generator.py` | 多 Worker 竞速 + AKG LangGraphTask 全量前端 | ~1350 |
+| `agents.py` | Planner/Executor/Summarizer LLM agent，支持 persistent_lessons | ~560 |
 | `search.py` | 纯 Beam Search + 候选选择 + 经验管理 | ~150 |
 | `triton_backend.py` | 编译/计时/正确性/反PyTorch检测 | ~370 |
-| **`optimize_loop.py`** | **Episodic 外循环 orchestrator** | ~320 |
-| **`episode_store.py`** | **持久化 lessons/champion + plateau 检测 + lesson 蒸馏** | ~550 |
-| `scripts/convert_kb_level2.py` | Level 2/3 转换：权重提取 + expanded reference | ~300 |
-| `scripts/convert_kb_level1.py` | Level 1 转换（flashinfer-bench → Problem JSON） | ~150 |
-| `scripts/batch_run.py` | 批量实验执行器 | ~90 |
-| `fix_code_gen.py` | FixCodeGen 增量修复引擎（Search/Replace），4 级匹配降级 | ~290 |
-| `skill_loader.py` | Skill 文件加载器，YAML frontmatter 解析 + 按类别拼接 | ~80 |
-| `code_checker.py` | 静态代码检查（ast/compile/imports/中文残留）| ~120 |
-| `skills/` | AKG triton-cuda skill 文件（5 个，74KB）：fundamentals/patterns/operators/examples/debugging | — |
-| `prompts/` | 12 个独立 .txt 模板 | — |
+| **`optimize_loop.py`** | **Episodic 外循环 orchestrator** | ~590 |
+| **`episode_store.py`** | **持久化 lessons/champion + plateau 检测 + lesson 蒸馏** | ~510 |
+| `akg_frontend/` | **Vendored AKG akg_agents 包** (350 py, 6.9M) | — |
 
 **prompts 可变部分**：每个 prompt 独立一个 .txt，`{var}` 占位符。改 prompt 不需要改代码。
 
@@ -131,22 +133,37 @@ episodic:
 
 ## 关键设计决策
 
-### Generator v3（默认）：增强自愈闭环
+### Generator v5（默认）：全量 AKG 前端移植
 
-v3 在 v2 的 Designer→Coder→Conductor 基础上照搬 AKG 的生成前端：
+v5 将 AKG 的完整 LangGraph 生成前端 vendor 到 accelopt-triton（`akg_frontend/akg_agents/`），移除对外部 AKG 仓库的依赖。
 
-| 组件 | 文件 | 功能 |
+| 组件 | 来源 | 功能 |
 |------|------|------|
-| **codegen_router** | `generator.py:_extract_codegen_status` | Coder 输出后、Verifier 前检测 LLM 异常（截断/纯推理/内容过滤），跳过验证直接进 Conductor |
-| **taxonomy Conductor** | `prompts/conductor_v3.txt` | 0a/0b/A1/A2/B/B2 分类学 → JSON 输出 `{decision, suggestion}` |
-| **FixCodeGen** | `fix_code_gen.py` + `prompts/fix_code_gen.txt` | A1 局部错误时，search/replace 增量修复（4 级匹配降级），用 fast 模型 |
-| **安全网** | `_worker_v2` 内置 | total_steps ≤ 20, 单 agent 连续上限 3, 历史 5 次防重复 |
+| **LangGraphTask** | `akg_frontend/akg_agents/op/langgraph_op/task.py` | LangGraph 编排容器：构建图、准备状态、执行 ainvoke |
+| **Coder** | `akg_frontend/akg_agents/core/agent/coder.py` | RAG + local examples → Triton 代码生成 |
+| **CodeChecker** | `akg_frontend/akg_agents/op/utils/code_checker.py` | AST/compile/import 静态检查 |
+| **KernelVerifier** | `akg_frontend/akg_agents/op/verifier/kernel_verifier.py` | 模板生成验证脚本 → subprocess 隔离运行 |
+| **KernelConductor** | `akg_frontend/akg_agents/op/agents/kernel_conductor.py` | Skill 系统诊断 → 路由决策（Coder/FixCodeGen/finish） |
+| **FixCodeGen** | AKG 原生（nodes.py 内建） | Search/Replace 增量修复 |
+| **Skill 系统** | `akg_frontend/akg_agents/op/skill/` + `core_v2/skill/` | 分层 skill 选择（fundamental→guide→example→case→fix） |
+| **Worker 系统** | `akg_frontend/akg_agents/core/worker/` | LocalWorker + DevicePool GPU 管理 |
 
-修复路径：
-- **A1**（局部可定位）→ FixCodeGen 改 1-3 行 → 验证
-- **A2**（全局架构错）→ Coder 完全重写
-- **B**（环境问题）→ 放弃
-- **0a/0b**（LLM 输出异常）→ Coder 重写（缩短输出 / 避开触发词）
+**工作流（coder_only_workflow）**：
+```
+Coder → codegen_router → Conductor / CodeChecker
+CodeChecker → verifier / FixCodeGen / Coder
+FixCodeGen → Verifier
+Verifier → END / Conductor
+Conductor → Coder / FixCodeGen / END
+```
+
+**API 桥接**：`generator.py:_generate_kernel_akg()` 在调用 LangGraphTask 前将 `config.yaml` 的 `model_frontend` 映射到 `AIKG_*` + `AKG_AGENTS_*` 环境变量。
+
+**与旧 pipeline 的关键差异**：
+- **自包含**：不依赖外部 AKG 仓库的 sys.path hack
+- **完整 skill 系统**：13 个 triton-cuda SKILL.md + 分层选择器
+- **AKG 原生 Verifier**：使用 AKG 的模板渲染验证脚本，而非 accelopt 的 `run_isolated_validation`
+- **架构**：agent 代码全量 vendor，LLM 调用走 AKG 的 `create_llm_client()` 而非 accelopt 的 `_chat()`
 
 ### Generator 正确性
 - **反 PyTorch 检测** (`triton_backend.py:anti_pytorch_check`): 22 个正则扫描生成的代码，发现 `torch.relu/matmul/nn.Module` 等即拒绝
