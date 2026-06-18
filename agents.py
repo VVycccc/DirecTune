@@ -304,6 +304,13 @@ async def executor(
         if c.get("latency_ms"):
             baseline_latency_map[c["code"]] = c["latency_ms"]
 
+    # Try importing generator (uses multi-worker + refinement)
+    try:
+        from generator import generate_kernel as gen_kernel
+        _has_generator = True
+    except ImportError:
+        _has_generator = False
+
     results = []
     for plan_item in plans:
         baseline_code = plan_item["baseline_code"]
@@ -311,7 +318,44 @@ async def executor(
         plan_id = plan_item["plan_id"]
         branch_id = plan_item["branch_id"]
 
-        # Direct LLM edit (original AccelOpt path with NCU feedback)
+        # Use Generator for implementation, fall back to direct LLM edit
+        if _has_generator:
+            for si in range(num_samples):
+                kernel = await gen_kernel(
+                    problem, baseline_code, plan_text, config,
+                )
+                if kernel is not None:
+                    lat = kernel.get("latency_ms")
+                    results.append({
+                        "baseline_code": baseline_code,
+                        "plan_id": plan_id,
+                        "branch_id": branch_id,
+                        "sample_id": str(si),
+                        "code": kernel["code"],
+                        "compiled": True,
+                        "correct": True,
+                        "runnable": True,
+                        "latency_ms": lat,
+                    })
+                    bl = baseline_latency_map.get(baseline_code)
+                    if bl and lat:
+                        results[-1]["speedup"] = bl / lat
+
+                    # NCU profiling for successful kernels
+                    if lat is not None:
+                        profiler = _get_profiler(config)
+                        hw = profiler.profile(kernel["code"], problem, config)
+                        if hw:
+                            results[-1]["hw_metrics"] = hw
+                else:
+                    results.append({
+                        "baseline_code": baseline_code,
+                        "plan_id": plan_id,
+                        "branch_id": branch_id,
+                        "sample_id": str(si),
+                        "error": "Generator: all workers failed",
+                    })
+        else:
         user = _build_executor_user(problem_str, baseline_code, plan_text, config)
         responses = await _gather_llm(
             client, model_cfg["model"], system, user,
