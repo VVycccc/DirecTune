@@ -24,7 +24,7 @@ import yaml
 from pathlib import Path
 
 from triton_backend import Problem, ProfileResult, _normalize_shape, profile as triton_profile, load_problem
-from search import beam_search, select_candidates, update_experiences
+from search import select_candidates, update_experiences
 from agents import planner, executor, summarizer, _get_profiler
 
 

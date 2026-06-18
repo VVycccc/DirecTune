@@ -1,58 +1,9 @@
-"""Pure beam search logic — no I/O, no LLM calls, no Triton specifics."""
+"""Beam search utilities — candidate selection and experience memory.
 
-import random
+The main beam search loop lives in ``main.py:run_search_episode()``.
+"""
+
 from typing import Any
-
-
-def beam_search(
-    problem: Any,
-    initial_code: str,
-    config: dict,
-    planner_fn,
-    executor_fn,
-    summarizer_fn,
-) -> list[dict]:
-    """Beam search main loop. Returns best candidates from final iteration.
-
-    All agent behavior is injected via planner_fn/executor_fn/summarizer_fn
-    so search logic stays pure and testable.
-    """
-    candidates: list[dict] = [{
-        "code": initial_code,
-        "solution_path": config.get("initial_solution", ""),
-        "latency_ms": None,
-    }]
-    experiences: list[dict] = []
-
-    for iteration in range(config["iters"]):
-        print(f"\n=== Iteration {iteration + 1}/{config['iters']} === candidates={len(candidates)} experiences={len(experiences)}")
-
-        # 1. Planner: generate optimization plans per candidate
-        plans = planner_fn(candidates, experiences, config)
-
-        # 2. Executor: implement + profile each plan
-        executor_results = executor_fn(plans, problem, candidates, config)
-
-        # 3. Summarizer: extract optimization experiences
-        new_experiences = summarizer_fn(executor_results, candidates, config)
-
-        # 4. Update experience queue
-        experiences = update_experiences(
-            experiences, new_experiences,
-            capacity=config.get("exp_n", 16),
-            topk=config.get("topk", 8),
-        )
-
-        # 5. Select candidates for next iteration
-        candidates = select_candidates(
-            executor_results,
-            k=config.get("topk_candidates", 2),
-        )
-
-        best_lat = min(c["latency_ms"] for c in candidates if c.get("latency_ms"))
-        print(f"Iteration {iteration + 1} best latency: {best_lat:.4f} ms")
-
-    return candidates
 
 
 # ---------------------------------------------------------------------------
