@@ -304,13 +304,6 @@ async def executor(
         if c.get("latency_ms"):
             baseline_latency_map[c["code"]] = c["latency_ms"]
 
-    # Try importing generator (uses multi-worker + refinement)
-    try:
-        from generator import generate_kernel as gen_kernel
-        _has_generator = True
-    except ImportError:
-        _has_generator = False
-
     results = []
     for plan_item in plans:
         baseline_code = plan_item["baseline_code"]
@@ -318,105 +311,67 @@ async def executor(
         plan_id = plan_item["plan_id"]
         branch_id = plan_item["branch_id"]
 
-        # Use Generator (multi-worker + refinement) for higher correctness
-        if _has_generator:
-            for si in range(num_samples):
-                kernel = await gen_kernel(
-                    problem, baseline_code, plan_text, config,
-                )
-                if kernel is not None:
-                    lat = kernel.get("latency_ms")
-                    results.append({
-                        "baseline_code": baseline_code,
-                        "plan_id": plan_id,
-                        "branch_id": branch_id,
-                        "sample_id": str(si),
-                        "code": kernel["code"],
-                        "compiled": True,
-                        "correct": True,
-                        "runnable": True,
-                        "latency_ms": lat,
-                    })
-                    bl = baseline_latency_map.get(baseline_code)
-                    if bl and lat:
-                        results[-1]["speedup"] = bl / lat
+        # Direct LLM edit (original AccelOpt path with NCU feedback)
+        user = _build_executor_user(problem_str, baseline_code, plan_text, config)
+        responses = await _gather_llm(
+            client, model_cfg["model"], system, user,
+            n=num_samples, temperature=0.3,
+        )
 
-                    # NCU profiling for successful kernels
-                    if lat is not None:
-                        profiler = _get_profiler(config)
-                        hw = profiler.profile(kernel["code"], problem, config)
-                        if hw:
-                            results[-1]["hw_metrics"] = hw
+        for si, resp in enumerate(responses):
+            code = _extract_code(resp)
+            if code is None:
+                if resp and ("import triton" in resp or "def run" in resp or "@triton" in resp):
+                    code = resp
                 else:
                     results.append({
                         "baseline_code": baseline_code,
                         "plan_id": plan_id,
                         "branch_id": branch_id,
                         "sample_id": str(si),
-                        "error": "Generator: all workers failed",
+                        "code": resp,
+                        "error": "No code block found in LLM response",
                     })
-        else:
-            # Fallback: direct LLM + profile
-            user = _build_executor_user(problem_str, baseline_code, plan_text, config)
-            responses = await _gather_llm(
-                client, model_cfg["model"], system, user,
-                n=num_samples, temperature=0.3,
-            )
+                    continue
 
-            for si, resp in enumerate(responses):
-                code = _extract_code(resp)
-                if code is None:
-                    if resp and ("import triton" in resp or "def run" in resp or "@triton" in resp):
-                        code = resp
-                    else:
-                        results.append({
-                            "baseline_code": baseline_code,
-                            "plan_id": plan_id,
-                            "branch_id": branch_id,
-                            "sample_id": str(si),
-                            "code": resp,
-                            "error": "No code block found in LLM response",
-                        })
-                        continue
+            timeout = config.get("timeout_seconds", 300)
+            pr = triton_profile(code, problem, timeout_seconds=timeout)
 
-                timeout = config.get("timeout_seconds", 300)
-                pr = triton_profile(code, problem, timeout_seconds=timeout)
+            entry: dict = {
+                "baseline_code": baseline_code,
+                "plan_id": plan_id,
+                "branch_id": branch_id,
+                "sample_id": str(si),
+                "code": code,
+                "compiled": pr.compiled,
+                "correct": pr.correct,
+                "runnable": pr.runnable,
+            }
 
-                entry: dict = {
-                    "baseline_code": baseline_code,
-                    "plan_id": plan_id,
-                    "branch_id": branch_id,
-                    "sample_id": str(si),
-                    "code": code,
-                    "compiled": pr.compiled,
-                    "correct": pr.correct,
-                    "runnable": pr.runnable,
-                }
+            if pr.error:
+                entry["error"] = pr.error
+                import os as _os
+                dbg_dir = "output/_debug"
+                _os.makedirs(dbg_dir, exist_ok=True)
+                dbg_path = _os.path.join(dbg_dir, f"{plan_id}_s{si}.py")
+                with open(dbg_path, "w") as _f:
+                    _f.write(f"# Error: {pr.error}\n\n{code}")
+                entry["debug_path"] = dbg_path
 
-                if pr.error:
-                    entry["error"] = pr.error
-                    import os as _os
-                    dbg_dir = "output/_debug"
-                    _os.makedirs(dbg_dir, exist_ok=True)
-                    dbg_path = _os.path.join(dbg_dir, f"{plan_id}_s{si}.py")
-                    with open(dbg_path, "w") as _f:
-                        _f.write(f"# Error: {pr.error}\n\n{code}")
-                    entry["debug_path"] = dbg_path
+            if pr.latency_ms is not None:
+                entry["latency_ms"] = pr.latency_ms
+                bl = baseline_latency_map.get(baseline_code)
+                if bl:
+                    entry["speedup"] = bl / pr.latency_ms
 
-                if pr.latency_ms is not None:
-                    entry["latency_ms"] = pr.latency_ms
-                    bl = baseline_latency_map.get(baseline_code)
-                    if bl:
-                        entry["speedup"] = bl / pr.latency_ms
+            # NCU profiling for successful kernels
+            if pr.compiled and pr.correct and pr.latency_ms is not None:
+                profiler = _get_profiler(config)
+                hw = profiler.profile(code, problem, config)
+                if hw:
+                    entry["hw_metrics"] = hw
 
-                # NCU profiling for successful kernels
-                if pr.compiled and pr.correct and pr.latency_ms is not None:
-                    profiler = _get_profiler(config)
-                    hw = profiler.profile(code, problem, config)
-                    if hw:
-                        entry["hw_metrics"] = hw
-
-                results.append(entry)
+            results.append(entry)
 
     return results
 
