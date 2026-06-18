@@ -7,7 +7,7 @@
 | 版本 | git tag | 内容 |
 |------|---------|------|
 | v4 | `v4` (78a520a) | Search 三角色 beam search（planner→executor→summarizer）+ executor 全量静态 skill（72KB）+ 全量重写重试。Generator 为 AKG v5 全量前端。 |
-| v5 | `v5` | Search 统一编辑 agent：融合 planner+executor 为单 agent、动态 skill 检索（72KB→~20KB）、FixCodeGen 增量编辑（默认 search/replace，失败回退全量重写）、移除每轮 summarizer（记忆层靠 episode 边界蒸馏）。`search_mode` 开关保留 classic。 |
+| v5 | `v5` (7a14472) | Search 统一编辑 agent：融合 planner+executor 为单 agent、动态 skill 检索（72KB→~20KB）、FixCodeGen 增量编辑（默认 search/replace，失败回退全量重写）、移除每轮 summarizer（记忆层靠 episode 边界蒸馏）。`search_mode` 开关保留 classic。 |
 
 > 注：此处 v4/v5 指 **Search 架构版本**；Generator 内部版本号（v3/v5 AKG 前端）独立。
 
