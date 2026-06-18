@@ -72,6 +72,11 @@ def _patch_device_in_source(source: str) -> str:
         return source
 
     import re as _re
+    # Extract actual first parameter name from def run(XXX, ...)
+    first_param = "x"  # default
+    m = _re.search(r'def run\((\w+)', source)
+    if m:
+        first_param = m.group(1)
     lines = source.split("\n")
     new_lines = []
     injected = False
@@ -79,7 +84,7 @@ def _patch_device_in_source(source: str) -> str:
         new_lines.append(line)
         if not injected and line.strip().startswith("def run("):
             indent = len(line) - len(line.lstrip())
-            new_lines.append(" " * (indent + 4) + "_dev = x.device")
+            new_lines.append(" " * (indent + 4) + f"_dev = {first_param}.device")
             injected = True
     source = "\n".join(new_lines)
     source = _re.sub(
