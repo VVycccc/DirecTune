@@ -183,16 +183,22 @@ async def run_search_episode(
 
     # If initial kernel is not Triton (e.g. PyTorch stub), generate one first
     if "@triton.jit" not in candidates[0].get("code", ""):
-        print("  Initial kernel is not Triton — generating via AKG Generator...")
+        print("  Initial kernel is not Triton — generating via Generator...")
         try:
             from generator import generate_kernel as _gen
-            plan = "Generate a correct Triton kernel that implements the reference computation"
-            gen_result = await _gen(problem, candidates[0]["code"], plan, config)
+            # Use v3 for def run() format (Level 1), akg for nn.Module (Level 2+)
+            gen_config = dict(config)
+            if "nn.Module" in candidates[0]["code"]:
+                gen_config["gen_mode"] = "akg"
+            else:
+                gen_config["gen_mode"] = "v3"
+            plan = "Generate a correct, high-performance Triton kernel for this computation"
+            gen_result = await _gen(problem, candidates[0]["code"], plan, gen_config)
             if gen_result and gen_result.get("code"):
                 candidates[0]["code"] = gen_result["code"]
                 if gen_result.get("latency_ms"):
                     candidates[0]["latency_ms"] = gen_result["latency_ms"]
-                print(f"  Generator produced {len(gen_result['code'])} chars, latency={gen_result.get('latency_ms')}ms")
+                print(f"  Generator ({gen_config['gen_mode']}) → {len(gen_result['code'])} chars, latency={gen_result.get('latency_ms')}ms")
             else:
                 print("  Generator failed — continuing with original code")
         except Exception as e:
