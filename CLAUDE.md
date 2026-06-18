@@ -7,7 +7,7 @@
 | 版本 | git tag | 内容 |
 |------|---------|------|
 | v4 | `v4` (78a520a) | Search 三角色 beam search（planner→executor→summarizer）+ executor 全量静态 skill（72KB）+ 全量重写重试。Generator 为 AKG v5 全量前端。 |
-| v5 | （实现中） | Search 统一编辑 agent：融合 planner+executor、动态 skill 检索、FixCodeGen 增量编辑、移除每轮 summarizer。 |
+| v5 | `v5` | Search 统一编辑 agent：融合 planner+executor 为单 agent、动态 skill 检索（72KB→~20KB）、FixCodeGen 增量编辑（默认 search/replace，失败回退全量重写）、移除每轮 summarizer（记忆层靠 episode 边界蒸馏）。`search_mode` 开关保留 classic。 |
 
 > 注：此处 v4/v5 指 **Search 架构版本**；Generator 内部版本号（v3/v5 AKG 前端）独立。
 
@@ -117,8 +117,10 @@ main.py
  ├─ fuser.py       # 阶段1: LLM 分析 PyTorch Model → 提取可融合子图 JSON
  ├─ generator.py   # 阶段2: 全量 AKG 前端 → LangGraphTask (coder_only_workflow)
  │   └─ akg_frontend/  # Vendored AKG akg_agents 包 (350 py, 6.9M)
- └─ search.py      # 阶段3: Beam Search (Planner/Executor/Summarizer) → 加速
-      │
+ └─ search.py      # 阶段3: 候选选择 + 经验管理（纯函数）
+      │  └─ run_search_episode() 按 config.search_mode 分支:
+      │     ├─ unified (v5 默认): agents.unified_editor() 单 agent 编辑 + 验证环
+      │     └─ classic: planner→executor→summarizer 三角色 beam search
       └─ optimize_loop.py  # [opt-in] Episodic 外循环
            ├─ 重复短 episode 调用 run_search_episode()
            ├─ episode_store.py   # 持久化 lessons + champion + plateau 检测
@@ -140,6 +142,14 @@ main.py
 - `detect_plateau()` 检测停滞并自动调整下一 episode 策略（breadth、iters 等）
 - `prompts/planner_system.txt` 和 `summarizer_system.txt` 的 `{past_experiences_section}` / `{past_lessons_context}` 占位符注入跨 episode 知识
 
+**Search 阶段（v5 统一编辑 agent，`search_mode: unified`）**:
+- `unified_editor()` 合并 planner+executor 为单 agent：一次推理内分析瓶颈 + 产 search/replace patch，消除自然语言交接损耗
+- 多次采样（`breadth`）产生前沿多样性，LLM 调用并行、验证串行（GPU 安全）
+- 默认 FixCodeGen 增量编辑（`parse_modifications` + `DiffApplier`），patch 失败或连续验证失败回退全量重写（规则化简，无 Conductor LLM，`unified_fail_threshold` 控制回退次数）
+- 动态 skill 检索：`_load_skill_context_dynamic()` 按 op_type 选 skill（72KB→~20KB），替代全量静态；`_derive_op_type` 重读 problem JSON 拿真 op_type
+- 移除每轮 summarizer：`_build_experiences_from_results()` 从 change_description 产 experience，记忆层靠 episode 边界蒸馏（optimize_loop 零改动）
+- `search_mode: classic` 保留 v4 三角色路径供消融
+
 ## 模块职责
 
 | 文件 | 职责 | 行数 |
@@ -147,7 +157,7 @@ main.py
 | `main.py` | 入口，自动路由 Level 1/2/3，包含可复用 `run_search_episode()` | ~570 |
 | `fuser.py` | 子图分解（1次 LLM 调用） | ~90 |
 | `generator.py` | 多 Worker 竞速 + AKG LangGraphTask 全量前端 | ~1350 |
-| `agents.py` | Planner/Executor/Summarizer LLM agent，支持 persistent_lessons | ~560 |
+| `agents.py` | classic: Planner/Executor/Summarizer；**v5: unified_editor + 动态 skill 检索 + FixCodeGen 增量编辑** | ~750 |
 | `search.py` | 纯 Beam Search + 候选选择 + 经验管理 | ~150 |
 | `triton_backend.py` | 编译/计时/正确性/反PyTorch检测 | ~370 |
 | **`optimize_loop.py`** | **Episodic 外循环 orchestrator** | ~590 |

@@ -25,7 +25,7 @@ from pathlib import Path
 
 from triton_backend import Problem, ProfileResult, _normalize_shape, profile as triton_profile, load_problem
 from search import select_candidates, update_experiences
-from agents import planner, executor, summarizer, _get_profiler
+from agents import planner, executor, summarizer, unified_editor, _get_profiler
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +125,42 @@ def _build_dispatch_plan(sg: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Experience builder for unified mode (v5) — replaces the summarizer LLM.
+# ---------------------------------------------------------------------------
+
+def _build_experiences_from_results(
+    results: list[dict], candidates: list[dict], config: dict,
+) -> list[dict]:
+    """Build episode-local experiences from unified_editor results.
+
+    Replaces the summarizer() LLM call in unified mode. Each result's
+    change_description becomes the experience summary; speedup drives the
+    positive/negative split that update_experiences expects. Shape matches
+    summarizer() output: {speedup, summary, title} — so optimize_loop's
+    lesson distillation (which reads exp.title/summary/speedup) works
+    unchanged.
+    """
+    baseline_latencies = {c.get("code", ""): c.get("latency_ms") for c in candidates}
+    experiences = []
+    for r in results:
+        latency = r.get("latency_ms")
+        change_desc = r.get("change_description", "")
+        edit_mode = r.get("edit_mode", "?")
+        if latency is not None:
+            bl = baseline_latencies.get(r.get("baseline_code", ""))
+            speedup = (bl / latency) if bl else 1.0
+            summary = change_desc or f"{edit_mode} edit, latency={latency:.4f}ms"
+            title = f"{edit_mode}: {speedup:.2f}x"
+        else:
+            speedup = 0.0
+            err = str(r.get("error", ""))[:200]
+            summary = f"[FAILED {edit_mode}] {change_desc}: {err}" if change_desc else f"[FAILED {edit_mode}] {err}"
+            title = f"failed {edit_mode}"
+        experiences.append({"speedup": speedup, "summary": summary, "title": title})
+    return experiences
+
+
+# ---------------------------------------------------------------------------
 # Reusable search episode runner
 # ---------------------------------------------------------------------------
 
@@ -207,19 +243,37 @@ async def run_search_episode(
 
     all_results: list[dict] = []
 
+    search_mode = config.get("search_mode", "unified")  # 【兼容】unified (v5) | classic
+    print(f"\n[search_mode={search_mode}]")
+
     for iteration in range(config["iters"]):
-        print(f"\n=== Iteration {iteration + 1}/{config['iters']} ===")
+        print(f"\n=== Iteration {iteration + 1}/{config['iters']} === (mode={search_mode})")
 
-        # 1. Planner
-        plans = await planner(candidates, experiences, problem, config,
-                              persistent_lessons=persistent_lessons)
-        print(f"  Planner: {len(plans)} plans generated")
+        if search_mode == "unified":
+            # 【融合】unified editor merges planner + executor into one agent.
+            results = await unified_editor(
+                candidates, experiences, problem, config,
+                persistent_lessons=persistent_lessons,
+            )
+            print(f"  UnifiedEditor: {len(results)} edits attempted")
+            # 【移除】no per-iteration summarizer LLM — experiences come from
+            # the agent's own change_description.
+            new_experiences = _build_experiences_from_results(results, candidates, config)
+            print(f"  Experiences: {len(new_experiences)} (from change_descriptions)")
+            num_plans = len(results)  # checkpoint-compat field
+        else:
+            # 【兼容】classic 3-role path (planner → executor → summarizer), unchanged.
+            plans = await planner(candidates, experiences, problem, config,
+                                  persistent_lessons=persistent_lessons)
+            print(f"  Planner: {len(plans)} plans generated")
+            results = await executor(plans, problem, candidates, config)
+            print(f"  Executor: {len(results)} implementations profiled")
+            new_experiences = await summarizer(results, candidates, config,
+                                               persistent_lessons=persistent_lessons)
+            print(f"  Summarizer: {len(new_experiences)} experiences extracted")
+            num_plans = len(plans)
 
-        # 2. Executor
-        results = await executor(plans, problem, candidates, config)
-        print(f"  Executor: {len(results)} implementations profiled")
-
-        # Log successful and failed results
+        # Log successful and failed results (shared)
         successes = [r for r in results if r.get("latency_ms")]
         errors = [r for r in results if r.get("error")]
         if successes:
@@ -231,10 +285,11 @@ async def run_search_episode(
                 err_msg = str(e.get("error", ""))[:120]
                 print(f"  Error: {e.get('plan_id', '?')} — {err_msg}")
 
-        # 3. Summarizer
-        new_experiences = await summarizer(results, candidates, config,
-                                           persistent_lessons=persistent_lessons)
-        print(f"  Summarizer: {len(new_experiences)} experiences extracted")
+        # unified-mode edit-mode breakdown
+        if search_mode == "unified" and successes:
+            inc = sum(1 for r in successes if r.get("edit_mode") == "incremental")
+            fr = sum(1 for r in successes if r.get("edit_mode") == "full_rewrite")
+            print(f"  Edit modes (successful): incremental={inc}, full_rewrite={fr}")
 
         # 4. Update experience queue
         experiences = update_experiences(
@@ -260,7 +315,8 @@ async def run_search_episode(
         iter_data = {
             "episode": episode_id,
             "iteration": iteration + 1,
-            "num_plans": len(plans),
+            "search_mode": search_mode,
+            "num_plans": num_plans,
             "num_results": len(results),
             "num_experiences": len(new_experiences),
             "candidates": [

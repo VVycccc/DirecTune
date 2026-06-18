@@ -14,8 +14,9 @@ from pathlib import Path
 
 from openai import AsyncOpenAI
 
-from triton_backend import Problem, ProfileResult, profile as triton_profile
+from triton_backend import Problem, ProfileResult, profile as triton_profile, anti_pytorch_check
 from hardware_profiler import create_profiler, HardwareProfiler, summarize_profile_metrics
+from fix_code_gen import parse_modifications, DiffApplier, truncate_error_log
 
 # Module-level profiler cache (lazily created once per process)
 _profiler: HardwareProfiler | None = None
@@ -139,35 +140,38 @@ def _format_hw_profile(latency: float | None, hw_metrics: dict | None) -> str:
     return "\n".join(lines)
 
 
+def _build_lessons_section(persistent_lessons: list[dict] | None) -> str:
+    """Build the {past_experiences_section} block from persistent lessons.
+
+    Shared by planner (classic) and unified_editor (v5). Episode-local
+    experiences are injected separately by the caller (appended to the
+    system prompt at call time), so this covers only cross-episode lessons.
+    """
+    if not persistent_lessons:
+        return ""
+    recipes = [l for l in persistent_lessons if not l.get("anti_pattern", False)]
+    anti = [l for l in persistent_lessons if l.get("anti_pattern", False)]
+    parts = []
+    if recipes:
+        parts.append("## Cross-Episode Optimization Recipes (proven strategies)\n")
+        for l in recipes[-8:]:  # Most recent 8 recipes
+            parts.append(f"- **{l.get('title', 'Recipe')}**: {l.get('strategy', '')}")
+            focus = l.get("suggested_focus", "")
+            if focus:
+                parts.append(f"  → Suggested focus: {focus}")
+        parts.append("")
+    if anti:
+        parts.append("## Cross-Episode Anti-Patterns (avoid these)\n")
+        for l in anti[-5:]:  # Most recent 5 anti-patterns
+            parts.append(f"- ⚠ **{l.get('title', 'Anti-pattern')}**: {l.get('strategy', '')}")
+        parts.append("")
+    return "\n".join(parts)
+
+
 def _build_planner_system(config: dict, persistent_lessons: list[dict] | None = None) -> str:
     path = Path(config["prompt_dir"]) / "planner_system.txt"
     template = _read(str(path))
-
-    # Build the {past_experiences_section} block.
-    # Episode-local experiences are injected separately by the planner() caller
-    # (appended to the system prompt at call time, below).  Persistent
-    # cross-episode lessons go into this placeholder so they appear before the
-    # Triton reference material.
-    section = ""
-    if persistent_lessons:
-        recipes = [l for l in persistent_lessons if not l.get("anti_pattern", False)]
-        anti = [l for l in persistent_lessons if l.get("anti_pattern", False)]
-        parts = []
-        if recipes:
-            parts.append("## Cross-Episode Optimization Recipes (proven strategies)\n")
-            for l in recipes[-8:]:  # Most recent 8 recipes
-                parts.append(f"- **{l.get('title', 'Recipe')}**: {l.get('strategy', '')}")
-                focus = l.get("suggested_focus", "")
-                if focus:
-                    parts.append(f"  → Suggested focus: {focus}")
-            parts.append("")
-        if anti:
-            parts.append("## Cross-Episode Anti-Patterns (avoid these)\n")
-            for l in anti[-5:]:  # Most recent 5 anti-patterns
-                parts.append(f"- ⚠ **{l.get('title', 'Anti-pattern')}**: {l.get('strategy', '')}")
-            parts.append("")
-        section = "\n".join(parts)
-
+    section = _build_lessons_section(persistent_lessons)
     return _render(template, past_experiences_section=section)
 
 
@@ -316,6 +320,82 @@ def _load_skill_context(config: dict) -> str:
     if parts:
         return "\n\n".join(parts)
     return ""
+
+
+# ---------------------------------------------------------------------------
+# Dynamic skill retrieval (v5) — replaces static _load_skill_context for the
+# unified editor. Selects only skills relevant to the current operator type
+# via AKG's OperatorSkillCatalog, instead of dumping all 72KB.
+# ---------------------------------------------------------------------------
+
+# Problem JSON op_type vocabulary -> skill metadata operator_type vocabulary.
+# Problems use "gemm"/"reduction"; skill operator_patterns use "matmul"/"reduce".
+_OP_TYPE_TO_SKILL = {
+    "gemm": "matmul",
+    "reduction": "reduce",
+}
+
+
+def _derive_op_type(problem: Problem, config: dict) -> str:
+    """Derive the operator_type used for skill filtering.
+
+    The Problem dataclass drops op_type from the JSON (triton_backend.load_problem),
+    and optimize_loop._get_op_type() returns None via getattr(problem, "op_type").
+    So we re-read the problem JSON file for the true op_type, then map vocab.
+    Skills with operator_patterns="all" match any type (handled by the matcher).
+    """
+    # 1. Explicit override in config takes priority.
+    ot = config.get("op_type")
+    if ot:
+        return _OP_TYPE_TO_SKILL.get(ot, ot)
+    # 2. Re-read the problem JSON file.
+    problem_path = config.get("problem")
+    if problem_path:
+        try:
+            with open(problem_path) as f:
+                data = json.load(f)
+            raw = data.get("op_type", "")
+            if raw:
+                return _OP_TYPE_TO_SKILL.get(raw, raw)
+        except Exception:
+            pass
+    return ""
+
+
+def _load_skill_context_dynamic(config: dict, problem: Problem) -> str:
+    """Dynamically retrieve AKG skills filtered by operator type.
+
+    Replaces the static 72KB full-load (_load_skill_context). Uses
+    OperatorSkillCatalog.filter_by_context to keep only skills relevant to
+    the current op_type (plus "all"-tagged general skills). Falls back to
+    the static full load on any failure so the editor always has *some*
+    skill context.
+    """
+    try:
+        import sys as _sys
+        akg_root = str(Path(__file__).resolve().parent / "akg_frontend")
+        if akg_root not in _sys.path:
+            _sys.path.insert(0, akg_root)
+        from akg_agents.op.skill.operator_skill_catalog import OperatorSkillCatalog
+
+        catalog = OperatorSkillCatalog()
+        op_type = _derive_op_type(problem, config)
+        skills = catalog.filter_by_context(
+            dsl="triton_cuda",
+            backend="cuda",
+            framework="torch",
+            hardware="a100",
+            operator_type=op_type,
+        )
+        if skills:
+            rendered = OperatorSkillCatalog.render_as_markdown(skills)
+            names = [getattr(s, "name", "?") for s in skills]
+            print(f"  [dynamic-skill] op_type={op_type!r} -> {len(skills)} skills: {names}")
+            return rendered
+        print(f"  [dynamic-skill] no skills matched op_type={op_type!r}, falling back to static load")
+    except Exception as e:
+        print(f"  [dynamic-skill] catalog failed: {e!r}, falling back to static load")
+    return _load_skill_context(config)
 
 
 async def executor(
@@ -569,3 +649,273 @@ async def summarizer(
             })
 
     return experiences
+
+
+# ---------------------------------------------------------------------------
+# Unified editing agent (v5) — merges planner + executor into a single agent
+# that analyzes the bottleneck and emits an incremental search/replace patch
+# in one inference. Falls back to full rewrite only when the patch fails to
+# apply or verification keeps failing. Replaces the 3-role beam search.
+# ---------------------------------------------------------------------------
+
+def _verify_code(code: str, problem: Problem, timeout: int) -> tuple[ProfileResult | None, str | None]:
+    """Anti-PyTorch pre-check + compile/correctness/benchmark verification.
+
+    Returns (ProfileResult, None) on success, or (None, error_str) on failure.
+    Centralizes the verification so the incremental and full-rewrite paths
+    share identical checks.
+    """
+    ap_err = anti_pytorch_check(code)
+    if ap_err:
+        return None, f"[anti-pytorch] {ap_err}"
+    pr = triton_profile(code, problem, timeout_seconds=timeout)
+    if pr.compiled and pr.correct:
+        return pr, None
+    if not pr.compiled:
+        return None, f"[compile] {pr.error}"
+    if not pr.correct:
+        return None, f"[validation] {pr.error}"
+    return None, pr.error or "verification failed"
+
+
+def _build_unified_system(
+    config: dict, problem: Problem, persistent_lessons: list[dict] | None = None,
+) -> str:
+    """System prompt for the unified editor: dynamic skill + lessons + triton ref."""
+    prompt_dir = Path(config["prompt_dir"])
+    template = _read(str(prompt_dir / "unified_editor_system.txt"))
+    section = _build_lessons_section(persistent_lessons)
+    skill_ctx = _load_skill_context_dynamic(config, problem)
+    triton_ref = ""
+    ref_path = prompt_dir / "triton_api_reference.md"
+    if ref_path.exists():
+        triton_ref = _read(str(ref_path))
+    return _render(
+        template,
+        triton_api_ref=triton_ref,
+        skill_context=skill_ctx,
+        past_experiences_section=section,
+    )
+
+
+def _build_unified_user(
+    kernel_code: str, problem_str: str, profile_str: str, config: dict,
+) -> str:
+    path = Path(config["prompt_dir"]) / "unified_editor_user.txt"
+    template = _read(str(path))
+    return _render(
+        template,
+        definition_str=problem_str,
+        kernel_code=kernel_code,
+        profile=profile_str,
+    )
+
+
+def _parse_unified_response(resp: str | None) -> tuple[list, str]:
+    """Parse the unified editor's JSON into (modifications, change_description).
+
+    Reuses fix_code_gen.parse_modifications for the modifications list, and
+    separately extracts change_description/summary for experience seeding.
+    """
+    mods = parse_modifications(resp) if resp else []
+    change_desc = ""
+    if resp:
+        try:
+            m = re.search(r"\{.*\}", resp, re.DOTALL)
+            if m:
+                data = json.loads(m.group(0))
+                change_desc = data.get("change_description") or data.get("summary") or ""
+        except Exception:
+            pass
+    return mods, change_desc
+
+
+def _build_unified_result(
+    baseline_code: str, plan_id: str, ci: int, code: str, pr: ProfileResult,
+    change_desc: str, edit_mode: str, match_levels: dict,
+    baseline_latency_map: dict, config: dict, problem: Problem,
+) -> dict:
+    """Build a success result entry (executor-result-compatible shape)."""
+    entry: dict = {
+        "baseline_code": baseline_code,
+        "plan_id": plan_id,
+        "branch_id": str(ci),
+        "sample_id": "0",
+        "code": code,
+        "compiled": pr.compiled,
+        "correct": pr.correct,
+        "runnable": pr.runnable,
+        "change_description": change_desc,
+        "edit_mode": edit_mode,
+        "match_levels": match_levels,
+    }
+    if pr.error:
+        entry["error"] = pr.error
+    if pr.latency_ms is not None:
+        entry["latency_ms"] = pr.latency_ms
+        bl = baseline_latency_map.get(baseline_code)
+        if bl:
+            entry["speedup"] = bl / pr.latency_ms
+    if pr.compiled and pr.correct and pr.latency_ms is not None:
+        try:
+            profiler = _get_profiler(config)
+            hw = profiler.profile(code, problem, config)
+            if hw:
+                entry["hw_metrics"] = hw
+        except Exception as e:
+            print(f"  [unified] NCU profile failed: {e!r}")
+    return entry
+
+
+async def _unified_edit_one(
+    ci: int, ri: int, resp: str | None, baseline_code: str,
+    problem: Problem, config: dict, client: AsyncOpenAI, model: str,
+    baseline_latency_map: dict, problem_str: str, full_rewrite_system: str,
+) -> dict:
+    """Process one sampled patch: try incremental, fall back to full rewrite.
+
+    `resp` is the already-sampled incremental LLM response. `full_rewrite_system`
+    is the executor system prompt (with dynamic skill prepended) reused across
+    full-rewrite retries.
+    """
+    plan_id = f"ue_{ci}_{ri}"
+    timeout = config.get("timeout_seconds", 300)
+    max_full = config.get("unified_fail_threshold", 3)
+    change_desc = ""
+    match_levels: dict = {}
+    last_error = ""
+    last_code: str | None = None
+
+    # --- Phase 1: incremental search/replace patch ---
+    mods, change_desc = _parse_unified_response(resp)
+    if mods:
+        diff = DiffApplier.apply_modifications(baseline_code, mods, raw_llm_output=resp or "")
+        match_levels = dict(getattr(diff, "match_levels", {}) or {})
+        if diff.success and diff.modified_code:
+            new_code = diff.modified_code
+            last_code = new_code
+            pr, err = _verify_code(new_code, problem, timeout)
+            if pr is not None:
+                print(f"  [unified] ue_{ci}_{ri} ✓ incremental (match={match_levels})")
+                return _build_unified_result(
+                    baseline_code, plan_id, ci, new_code, pr, change_desc,
+                    "incremental", match_levels, baseline_latency_map, config, problem,
+                )
+            last_error = err or "verification failed"
+        else:
+            last_error = "patch apply failed: " + ("; ".join(diff.errors) if diff.errors else "no match")
+    elif resp:
+        last_error = "no modifications parsed from response"
+    else:
+        last_error = "LLM returned None"
+
+    # --- Phase 2: full-rewrite fallback (rule-based, no Conductor LLM) ---
+    for full in range(max_full):
+        user = _build_executor_user(
+            problem_str, baseline_code,
+            change_desc or "Rewrite the kernel to fix the error and apply the intended optimization.",
+            config,
+        )
+        if last_code is not None and last_error:
+            user += (
+                f"\n\n# 上次修改失败，请修正\n## 失败的代码\n```python\n{last_code[:3000]}\n```\n"
+                f"## 错误信息\n{truncate_error_log(last_error)}"
+            )
+        resp2 = await _chat(client, model, full_rewrite_system, user, temperature=0.3)
+        if resp2 is None:
+            last_error = "LLM call failed (full rewrite)"
+            continue
+        new_code = _extract_code(resp2)
+        if new_code is None:
+            if "import triton" in resp2 or "def run" in resp2 or "@triton" in resp2:
+                new_code = resp2
+            else:
+                last_error = "No code block found in full-rewrite response"
+                continue
+        last_code = new_code
+        pr, err = _verify_code(new_code, problem, timeout)
+        if pr is not None:
+            print(f"  [unified] ue_{ci}_{ri} ✓ full_rewrite (after {full + 1} attempt(s))")
+            return _build_unified_result(
+                baseline_code, plan_id, ci, new_code, pr, change_desc,
+                "full_rewrite", {}, baseline_latency_map, config, problem,
+            )
+        last_error = err or "verification failed"
+
+    print(f"  [unified] ue_{ci}_{ri} ✗ failed: {last_error[:120] if last_error else 'unknown'}")
+    return {
+        "baseline_code": baseline_code, "plan_id": plan_id, "branch_id": str(ci),
+        "sample_id": "0", "error": f"All {max_full} full-rewrite retries exhausted: {last_error}",
+        "change_description": change_desc, "edit_mode": "full_rewrite", "match_levels": match_levels,
+    }
+
+
+async def unified_editor(
+    candidates: list[dict],
+    experiences: list[dict],
+    problem: Problem,
+    config: dict,
+    persistent_lessons: list[dict] | None = None,
+) -> list[dict]:
+    """Unified editing agent (v5): merges planner + executor.
+
+    For each candidate, samples `breadth` incremental search/replace patches
+    in parallel (diversity via temperature), then verifies each. Falls back to
+    full rewrite when a patch fails to apply or verification fails. Returns
+    executor-result-shaped dicts directly consumable by select_candidates.
+
+    Episode-local `experiences` and cross-episode `persistent_lessons` are both
+    injected into the system prompt (the former appended, the latter via the
+    {past_experiences_section} placeholder) — same separation as the classic
+    planner.
+    """
+    model_cfg = config.get("model_backend", config["model"])
+    client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
+    system = _build_unified_system(config, problem, persistent_lessons)
+
+    # Inject episode-local experiences into system prompt (after persistent lessons)
+    if experiences:
+        exp_lines = ["\n# This Episode's Optimization Experiences\n"]
+        for i, exp in enumerate(experiences):
+            exp_lines.append(f"\n## Experience {i + 1}")
+            exp_lines.append(exp.get("summary", json.dumps(exp)))
+        system += "\n".join(exp_lines)
+
+    # Full-rewrite fallback reuses executor_system + dynamic skill prepended.
+    full_rewrite_system = _build_executor_system(config)
+    skill_ctx = _load_skill_context_dynamic(config, problem)
+    if skill_ctx:
+        full_rewrite_system = skill_ctx + "\n\n---\n\n" + full_rewrite_system
+
+    problem_str = _format_problem(problem)
+    breadth = config.get("breadth", 4)
+    temperature = config.get("unified_temperature", 0.7)
+
+    baseline_latency_map = {}
+    for c in candidates:
+        if c.get("latency_ms"):
+            baseline_latency_map[c["code"]] = c["latency_ms"]
+
+    results = []
+    for ci, candidate in enumerate(candidates):
+        baseline_code = candidate.get("code", "")
+        latency = candidate.get("latency_ms")
+        hw_metrics = candidate.get("hw_metrics")
+        profile_str = _format_hw_profile(latency, hw_metrics)
+        user = _build_unified_user(baseline_code, problem_str, profile_str, config)
+
+        # Phase 1: parallel sampling of `breadth` incremental patches.
+        print(f"  [unified] candidate {ci}: sampling {breadth} incremental patches (temp={temperature})")
+        responses = await _gather_llm(
+            client, model_cfg["model"], system, user, n=breadth, temperature=temperature,
+        )
+
+        # Phase 2: verify + fallback (sequential — GPU/CUDA ops are not concurrency-safe).
+        for ri, resp in enumerate(responses):
+            result = await _unified_edit_one(
+                ci, ri, resp, baseline_code, problem, config, client, model_cfg["model"],
+                baseline_latency_map, problem_str, full_rewrite_system,
+            )
+            results.append(result)
+
+    return results
