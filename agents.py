@@ -281,35 +281,72 @@ def _build_executor_user(problem_str: str, kernel_code: str, plan: str, config: 
     )
 
 
+def _load_skill_context(config: dict) -> str:
+    """Load AKG Triton skill knowledge for executor prompts.
+
+    Reads .md skill files from the AKG vendored triton-cuda skill directory.
+    """
+    skill_dir = config.get("skill_dir", "")
+    if not skill_dir:
+        # Default: use AKG vendored skills if available
+        default = Path(__file__).resolve().parent / "akg_frontend" / "akg_agents" / "op" / "resources" / "skills" / "triton-cuda"
+        if default.exists():
+            skill_dir = str(default)
+        else:
+            return ""
+
+    skill_path = Path(skill_dir)
+    if not skill_path.exists():
+        return ""
+
+    parts = []
+    for sub in ["guides", "evolved"]:
+        sub_path = skill_path / sub
+        if not sub_path.is_dir():
+            continue
+        for md_file in sorted(sub_path.glob("**/SKILL.md")):
+            try:
+                text = md_file.read_text()
+                if len(text) > 8000:
+                    text = text[:8000] + "\n...(truncated)\n"
+                parts.append(f"## {md_file.parent.name}\n{text}")
+            except Exception:
+                pass
+
+    if parts:
+        return "\n\n".join(parts)
+    return ""
+
+
 async def executor(
     plans: list[dict],
     problem: Problem,
     candidates: list[dict],
     config: dict,
 ) -> list[dict]:
-    """Implement each plan as Triton code, then compile + benchmark.
+    """Implement each plan by directly editing the kernel code.
 
-    Returns list of {baseline_code, plan_id, branch_id, code, compiled,
-    correct, latency_ms, speedup, error, ...}.
+    The LLM receives the current kernel + the planner's optimization plan,
+    and outputs a modified version.  Failed attempts are retried with error
+    feedback (max 3 retries per plan).  Successful kernels get NCU profiled.
     """
     model_cfg = config.get("model_backend", config["model"])
     client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
     system = _build_executor_system(config)
-    problem_str = _format_problem(problem)
-    num_samples = config.get("num_samples", 2)
 
-    # Build baseline latency map for speedup calculation
+    # Inject Triton skill context
+    skill_ctx = _load_skill_context(config)
+    if skill_ctx:
+        system = skill_ctx + "\n\n---\n\n" + system
+
+    problem_str = _format_problem(problem)
+    num_samples = config.get("num_samples", 1)
+    max_retries = config.get("executor_max_retries", 3)
+
     baseline_latency_map = {}
     for c in candidates:
         if c.get("latency_ms"):
             baseline_latency_map[c["code"]] = c["latency_ms"]
-
-    # Try importing generator (uses multi-worker + refinement)
-    try:
-        from generator import generate_kernel as gen_kernel
-        _has_generator = True
-    except ImportError:
-        _has_generator = False
 
     results = []
     for plan_item in plans:
@@ -318,97 +355,63 @@ async def executor(
         plan_id = plan_item["plan_id"]
         branch_id = plan_item["branch_id"]
 
-        # Use Generator for implementation, fall back to direct LLM edit
-        if _has_generator:
-            for si in range(num_samples):
-                kernel = await gen_kernel(
-                    problem, baseline_code, plan_text, config,
-                )
-                if kernel is not None:
-                    lat = kernel.get("latency_ms")
-                    results.append({
-                        "baseline_code": baseline_code,
-                        "plan_id": plan_id,
-                        "branch_id": branch_id,
-                        "sample_id": str(si),
-                        "code": kernel["code"],
-                        "compiled": True,
-                        "correct": True,
-                        "runnable": True,
-                        "latency_ms": lat,
-                    })
-                    bl = baseline_latency_map.get(baseline_code)
-                    if bl and lat:
-                        results[-1]["speedup"] = bl / lat
+        for si in range(num_samples):
+            code = None
+            for retry in range(max_retries + 1):
+                user = _build_executor_user(problem_str, baseline_code, plan_text, config)
+                if retry > 0 and code is not None and last_error:
+                    user += f"\n\n# 上次修改失败，请修正\n错误: {last_error[:2000]}"
 
-                    # NCU profiling for successful kernels
-                    if lat is not None:
-                        profiler = _get_profiler(config)
-                        hw = profiler.profile(kernel["code"], problem, config)
-                        if hw:
-                            results[-1]["hw_metrics"] = hw
-                else:
-                    results.append({
-                        "baseline_code": baseline_code,
-                        "plan_id": plan_id,
-                        "branch_id": branch_id,
-                        "sample_id": str(si),
-                        "error": "Generator: all workers failed",
-                    })
-        else:
-        user = _build_executor_user(problem_str, baseline_code, plan_text, config)
-        responses = await _gather_llm(
-            client, model_cfg["model"], system, user,
-            n=num_samples, temperature=0.3,
-        )
-
-        for si, resp in enumerate(responses):
-            code = _extract_code(resp)
-            if code is None:
-                if resp and ("import triton" in resp or "def run" in resp or "@triton" in resp):
-                    code = resp
-                else:
-                    results.append({
-                        "baseline_code": baseline_code,
-                        "plan_id": plan_id,
-                        "branch_id": branch_id,
-                        "sample_id": str(si),
-                        "code": resp,
-                        "error": "No code block found in LLM response",
-                    })
+                resp = await _chat(client, model_cfg["model"], system, user, temperature=0.3 if retry > 0 else 0.7)
+                if resp is None:
+                    last_error = "LLM call failed"
                     continue
 
-            timeout = config.get("timeout_seconds", 300)
-            pr = triton_profile(code, problem, timeout_seconds=timeout)
+                new_code = _extract_code(resp)
+                if new_code is None:
+                    if resp and ("import triton" in resp or "def run" in resp or "@triton" in resp):
+                        new_code = resp
+                    else:
+                        last_error = "No code block found in LLM response"
+                        continue
+
+                timeout = config.get("timeout_seconds", 300)
+                pr = triton_profile(new_code, problem, timeout_seconds=timeout)
+
+                if pr.compiled and pr.correct:
+                    code = new_code
+                    break
+
+                last_error = pr.error or "Verification failed"
+                if not pr.compiled:
+                    last_error = f"[compile] {pr.error}"
+                elif not pr.correct:
+                    last_error = f"[validation] {pr.error}"
+
+            if code is None:
+                results.append({
+                    "baseline_code": baseline_code, "plan_id": plan_id,
+                    "branch_id": branch_id, "sample_id": str(si),
+                    "error": f"All {max_retries} retries exhausted: {last_error}" if last_error else "No code produced",
+                })
+                continue
+
+            pr = triton_profile(code, problem, timeout_seconds=config.get("timeout_seconds", 300))
 
             entry: dict = {
-                "baseline_code": baseline_code,
-                "plan_id": plan_id,
-                "branch_id": branch_id,
-                "sample_id": str(si),
+                "baseline_code": baseline_code, "plan_id": plan_id,
+                "branch_id": branch_id, "sample_id": str(si),
                 "code": code,
-                "compiled": pr.compiled,
-                "correct": pr.correct,
-                "runnable": pr.runnable,
+                "compiled": pr.compiled, "correct": pr.correct, "runnable": pr.runnable,
             }
-
             if pr.error:
                 entry["error"] = pr.error
-                import os as _os
-                dbg_dir = "output/_debug"
-                _os.makedirs(dbg_dir, exist_ok=True)
-                dbg_path = _os.path.join(dbg_dir, f"{plan_id}_s{si}.py")
-                with open(dbg_path, "w") as _f:
-                    _f.write(f"# Error: {pr.error}\n\n{code}")
-                entry["debug_path"] = dbg_path
-
             if pr.latency_ms is not None:
                 entry["latency_ms"] = pr.latency_ms
                 bl = baseline_latency_map.get(baseline_code)
                 if bl:
                     entry["speedup"] = bl / pr.latency_ms
 
-            # NCU profiling for successful kernels
             if pr.compiled and pr.correct and pr.latency_ms is not None:
                 profiler = _get_profiler(config)
                 hw = profiler.profile(code, problem, config)
