@@ -26,6 +26,42 @@ python optimize_loop.py --config config.yaml --episodes 5 --episode-iters 4
 
 API 配置在 `config.yaml` 里，当前使用 DS4Pro (`api.deepseek.com/v1`, model `deepseek-v4-pro`)。
 
+## 规范化输出（实验记录要求）
+
+所有实验运行必须产出结构化日志。默认包含 1+3，明确要求「完整 trace」时才包含 2。
+
+### 1. 流程走到哪一步（默认必须）
+
+输出文件：`output/{exp_name}/{problem_name}/pipeline_status.json`，记录每个阶段的状态、耗时、关键指标。格式同上节。
+
+### 2. 大模型每次返回的结果（仅在明确要求时启用）
+
+按 agent 类型分目录存档每次 LLM 调用的 system/user/response/耗时，目录结构同上一版。
+
+### 3. 错误原因（默认必须）
+
+每个失败点记录结构化错误信息：
+
+```json
+{
+  "stage": "executor",
+  "agent": "executor",
+  "plan_id": "plan_0_0",
+  "retry": 2,
+  "error_type": "validation",
+  "error_message": "name 'x' is not defined",
+  "root_cause": "LLM dropped helper function get_init_inputs() during rewrite",
+  "baseline_has_function": true,
+  "generated_has_function": false
+}
+```
+
+错误分类：`compile_error` | `validation_error` | `llm_error` | `pipeline_error` | `oom_error`
+
+### 实现方式
+
+在 `main.py` 和 `agents.py` 的关键节点插入 `_save_trace()` 调用，统一写入上述结构。实验启动时通过 `config.yaml` 中的 `exp_name` 字段指定实验名称。
+
 ## NCU Profiling
 
 已配置 passwordless sudo，无需密码即可采集 GPU 性能计数器：
