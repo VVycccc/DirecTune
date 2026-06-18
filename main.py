@@ -181,6 +181,24 @@ async def run_search_episode(
     output_dir = episode_output_dir or config["output_dir"]
     os.makedirs(output_dir, exist_ok=True)
 
+    # If initial kernel is not Triton (e.g. PyTorch stub), generate one first
+    if "@triton.jit" not in candidates[0].get("code", ""):
+        print("  Initial kernel is not Triton — generating via AKG Generator...")
+        try:
+            from generator import generate_kernel as _gen
+            plan = "Generate a correct Triton kernel that implements the reference computation"
+            gen_result = await _gen(problem, candidates[0]["code"], plan, config)
+            if gen_result and gen_result.get("code"):
+                candidates[0]["code"] = gen_result["code"]
+                if gen_result.get("latency_ms"):
+                    candidates[0]["latency_ms"] = gen_result["latency_ms"]
+                print(f"  Generator produced {len(gen_result['code'])} chars, latency={gen_result.get('latency_ms')}ms")
+            else:
+                print("  Generator failed — continuing with original code")
+        except Exception as e:
+            print(f"  Generator failed: {e} — continuing with original code")
+        _torch.cuda.empty_cache()
+
     all_results: list[dict] = []
 
     for iteration in range(config["iters"]):
