@@ -2,6 +2,15 @@
 
 三阶段 GPU 内核生成与优化流水线：Fuser → Generator → AccelOpt
 
+## 版本演进
+
+| 版本 | git tag | 内容 |
+|------|---------|------|
+| v4 | `v4` (78a520a) | Search 三角色 beam search（planner→executor→summarizer）+ executor 全量静态 skill（72KB）+ 全量重写重试。Generator 为 AKG v5 全量前端。 |
+| v5 | （实现中） | Search 统一编辑 agent：融合 planner+executor、动态 skill 检索、FixCodeGen 增量编辑、移除每轮 summarizer。 |
+
+> 注：此处 v4/v5 指 **Search 架构版本**；Generator 内部版本号（v3/v5 AKG 前端）独立。
+
 ## Quick start
 
 ```bash
