@@ -357,10 +357,12 @@ async def executor(
 
         for si in range(num_samples):
             code = None
+            last_error = ""
+            last_code = None
             for retry in range(max_retries + 1):
                 user = _build_executor_user(problem_str, baseline_code, plan_text, config)
-                if retry > 0 and code is not None and last_error:
-                    user += f"\n\n# 上次修改失败，请修正\n错误: {last_error[:2000]}"
+                if retry > 0 and last_code is not None and last_error:
+                    user += f"\n\n# 上次修改失败，请修正\n## 失败的代码\n```python\n{last_code[:3000]}\n```\n## 错误信息\n{last_error[:2000]}"
 
                 resp = await _chat(client, model_cfg["model"], system, user, temperature=0.3 if retry > 0 else 0.7)
                 if resp is None:
@@ -368,6 +370,7 @@ async def executor(
                     continue
 
                 new_code = _extract_code(resp)
+                last_code = new_code
                 if new_code is None:
                     if resp and ("import triton" in resp or "def run" in resp or "@triton" in resp):
                         new_code = resp
@@ -389,6 +392,12 @@ async def executor(
                     last_error = f"[validation] {pr.error}"
 
             if code is None:
+                # Save last failed attempt for debugging
+                if last_code:
+                    import os as _os2
+                    dbg_dir = "output/_debug"; _os2.makedirs(dbg_dir, exist_ok=True)
+                    with open(f"{dbg_dir}/{plan_id}_s{si}.py", "w") as _f:
+                        _f.write(f"# Error: {last_error}\n\n{last_code}")
                 results.append({
                     "baseline_code": baseline_code, "plan_id": plan_id,
                     "branch_id": branch_id, "sample_id": str(si),
