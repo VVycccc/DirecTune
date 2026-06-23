@@ -14,7 +14,7 @@ from pathlib import Path
 
 from openai import AsyncOpenAI
 
-from triton_backend import Problem, ProfileResult, profile as triton_profile, anti_pytorch_check
+from triton_backend import Problem, ProfileResult, profile as triton_profile, anti_pytorch_check, adaptive_rel_tol, record_usage
 from hardware_profiler import create_profiler, HardwareProfiler, summarize_profile_metrics
 from fix_code_gen import parse_modifications, DiffApplier, truncate_error_log
 
@@ -80,6 +80,7 @@ async def _chat(
                 max_tokens=max_tokens,
                 timeout=timeout,
             )
+            record_usage(resp)
             return resp.choices[0].message.content
         except Exception as e:
             if attempt == 4:
@@ -668,7 +669,7 @@ def _verify_code(code: str, problem: Problem, timeout: int) -> tuple[ProfileResu
     ap_err = anti_pytorch_check(code)
     if ap_err:
         return None, f"[anti-pytorch] {ap_err}"
-    pr = triton_profile(code, problem, timeout_seconds=timeout)
+    pr = triton_profile(code, problem, timeout_seconds=timeout, rel_tol=adaptive_rel_tol(problem))
     if pr.compiled and pr.correct:
         return pr, None
     if not pr.compiled:

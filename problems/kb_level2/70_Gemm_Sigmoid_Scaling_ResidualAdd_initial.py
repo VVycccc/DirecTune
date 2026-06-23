@@ -42,26 +42,22 @@ def get_init_inputs():
 #   gemm.bias: [8192] (float32)
 
 # --- EXPANDED REFERENCE ---
-# The actual computation performed by Model.forward().
-# Triton kernel should implement equivalent operations using the weight tensors below.
-
+# run() 调用原始 Model.forward() 作为验证 ground truth（PyTorch 保证正确）。
+# 写 Triton kernel 时注意：
+#   - 不要照抄 nn.Module / Model.load_state_dict（anti_pytorch_check 禁止）
+#   - 权重从 _weights_path 用 torch.load 加载并缓存（首次 load 后复用，避免每次 load 慢 20×）
+#   - 权重 key 对应 Model.__init__ 的 self.xxx（如 self.gemm.weight → _weights['gemm.weight']）
 import torch as _torch
-_weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level2/70_Gemm_Sigmoid_Scaling_ResidualAdd_weights.pt"
-_weights = None
-_device = None
 
-def _init_weights(device):
-    global _weights, _device
-    _weights = {k: v.to(device) for k, v in _torch.load(_weights_path, map_location='cpu', weights_only=True).items()}
+_weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level2/70_Gemm_Sigmoid_Scaling_ResidualAdd_weights.pt"
+_model_cache = None
+_model_device = None
 
 def run(x):
-    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):
-        _init_weights(x.device)
-    gemm_bias = _weights['gemm.bias']  # [8192]
-    gemm_weight = _weights['gemm.weight']  # [8192, 8192]
-
-    x = _torch.nn.functional.linear(x, gemm_weight, gemm_bias)
-    x = _torch.sigmoid(x)
-    x = x * 2.0
-    x = x + original_x
-    return x
+    global _model_cache, _model_device
+    if _model_cache is None or _model_device != str(x.device):
+        _model_cache = Model(*get_init_inputs())
+        _model_cache.load_state_dict(_torch.load(_weights_path, map_location='cpu', weights_only=True))
+        _model_cache = _model_cache.to(x.device).eval()
+        _model_device = str(x.device)
+    return _model_cache(x)

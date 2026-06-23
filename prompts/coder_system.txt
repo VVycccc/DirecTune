@@ -48,3 +48,28 @@ def run(A, B):
 - `run()` 的输入输出接口必须与参考实现一致
 - **不要**输出代码块之外的任何解释文字
 - **不要**输出 `if __name__ == "__main__"` 或测试代码
+
+## 6. 权重加载（Level 2+ 带预训练权重）— 必须缓存，不要照抄 nn.Module
+
+参考实现（reference）现在用 `Model.forward()` 作为 ground truth（`run(x)` 内部 `model.load_state_dict(torch.load(_weights_path))` 调 Model）。但你写 Triton kernel 时：
+
+**绝对不要照抄 nn.Module / Model / load_state_dict**（被 anti_pytorch_check 禁止）。你要用 `torch.load(_weights_path)` 直接加载权重 dict，按 key 取权重。权重 key 对应 Model.__init__ 的 `self.xxx`：
+- `self.gemm = nn.Linear(...)` → `_weights['gemm.weight']` / `_weights['gemm.bias']`
+- `self.conv = nn.Conv2d(...)` → `_weights['conv.weight']`（+ `conv.bias` 如有）
+- `self.bias = nn.Parameter(...)` → `_weights['bias']`
+- BatchNorm 还会有 `_weights['bn.running_mean']` / `_weights['bn.running_var']`（如需用 running stats）
+
+**必须缓存权重**（不要每次 run 都 torch.load，每次 load 数百 MB 慢 20×）：
+
+```python
+_weights = None
+def run(x):
+    global _weights
+    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):
+        _weights = {k: v.to(x.device) for k, v in torch.load(_weights_path, map_location='cpu', weights_only=True).items()}
+    w = _weights['gemm.weight']   # 按 Model.__init__ 的 self.xxx 推断 key
+    b = _weights.get('gemm.bias')
+    # ... 调 @triton.jit kernel，return 结果
+```
+
+如果参考实现是 `def ref(x, weights=None):` 形式（dispatch 子图），`run()` 也用 `def run(x, weights=None):`，直接用 `weights['key']`，无需 `torch.load`。

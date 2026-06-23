@@ -23,7 +23,7 @@ import torch
 import yaml
 from pathlib import Path
 
-from triton_backend import Problem, ProfileResult, _normalize_shape, profile as triton_profile, load_problem
+from triton_backend import Problem, ProfileResult, _normalize_shape, profile as triton_profile, load_problem, adaptive_rel_tol, TOKEN_USAGE
 from search import select_candidates, update_experiences
 from agents import planner, executor, summarizer, unified_editor, _get_profiler
 
@@ -217,17 +217,22 @@ async def run_search_episode(
     output_dir = episode_output_dir or config["output_dir"]
     os.makedirs(output_dir, exist_ok=True)
 
+    # C: 时间预算从 episode 开头算（含二次生成 v3），避免 GLM-5.2 generator 慢导致 search 没到早停就被 shell timeout
+    import time as _time
+    search_start = _time.time()
+    time_budget = config.get("search_time_budget", 0)  # 秒，0=不限
+
     # If initial kernel is not Triton (e.g. PyTorch stub), generate one first
     if "@triton.jit" not in candidates[0].get("code", ""):
         print("  Initial kernel is not Triton — generating via Generator...")
         try:
             from generator import generate_kernel as _gen
-            # Use v3 for def run() format (Level 1), akg for nn.Module (Level 2+)
+            # level2 也用 v3：akg 的 ModelNew 范式（manual_seed 重建权重 + 需 get_init_inputs）
+            # 与 level2 的 run()/def ref() + frozen .pt 权重两层不兼容，会产出跑不起来的代码。
+            # v3 的 baseline_code_fallback 让 Coder 复制 reference 的 _weights_path 加载模式，
+            # 且 run_isolated_validation 透传 weights，数值与 frozen 权重对齐。
             gen_config = dict(config)
-            if "nn.Module" in candidates[0]["code"]:
-                gen_config["gen_mode"] = "akg"
-            else:
-                gen_config["gen_mode"] = "v3"
+            gen_config["gen_mode"] = "v3"
             plan = "Generate a correct, high-performance Triton kernel for this computation"
             gen_result = await _gen(problem, candidates[0]["code"], plan, gen_config)
             if gen_result and gen_result.get("code"):
@@ -247,6 +252,10 @@ async def run_search_episode(
     print(f"\n[search_mode={search_mode}]")
 
     for iteration in range(config["iters"]):
+        # C: 超时间预算早停，保留已产出 champion，避免 shell timeout (rc=124)
+        if time_budget and _time.time() - search_start > time_budget:
+            print(f"  ⏰ Search time budget ({time_budget}s) exceeded at iter {iteration+1}/{config['iters']}, early stop (champion preserved)")
+            break
         print(f"\n=== Iteration {iteration + 1}/{config['iters']} === (mode={search_mode})")
 
         if search_mode == "unified":
@@ -461,7 +470,10 @@ async def main():
                         reference=ref_code,
                     )
                     plan = _build_dispatch_plan(sg)
-                    result = await gen_kernel(sub_problem, ref_code, plan, config, weights=sub_weights)
+                    # level2 dispatch 用 v3：akg 的 ModelNew 与子图 def ref(x,weights)+frozen 权重不兼容
+                    dispatch_config = dict(config)
+                    dispatch_config["gen_mode"] = "v3"
+                    result = await gen_kernel(sub_problem, ref_code, plan, dispatch_config, weights=sub_weights)
                     if result:
                         sub_kernels.append({"id": sg["id"], "code": result["code"], "latency_ms": result.get("latency_ms")})
                         lat_str = f"{result['latency_ms']:.4f}" if result.get("latency_ms") else "N/A"
@@ -545,17 +557,25 @@ async def main():
                     # Inject correct _weights_path — prefer remapped weights if available
                     real_weights_path = compose_weights_path or config["initial_solution"].replace("_initial.py", "_weights.pt")
                     if Path(real_weights_path).exists():
-                        # Remove any existing _weights_path assignment (LLM may hallucinate paths)
+                        # Remove any existing _weights_path assignment (LLM may hallucinate paths).
+                        # 允许缩进：LLM 可能在 run() 内重新赋值 _weights_path = 'weights.pt' (29)
                         composed_kernels = re.sub(
-                            r'^_weights_path\s*=\s*.*$',
+                            r'^[ \t]*_weights_path\s*=\s*.*$',
                             f'_weights_path = {repr(str(real_weights_path))}',
                             composed_kernels,
                             flags=re.MULTILINE,
                         )
                         # Replace all torch.load("...any.pt"...) with torch.load(_weights_path, ...)
+                        # 允许 torch.load( 与引号间有空格
                         composed_kernels = re.sub(
-                            r'torch\.load\(["\'][^"\']*\.pt["\']',
+                            r'torch\.load\(\s*["\'][^"\']*\.pt["\']',
                             'torch.load(_weights_path',
+                            composed_kernels,
+                        )
+                        # 兜底：LLM 可能用 Path("x.pt")/open("x.pt") 绕过 torch.load 正则 (29)
+                        composed_kernels = re.sub(
+                            r'(\b(?:Path|open)\()\s*["\'][^"\']*\.pt["\']',
+                            r'\1_weights_path',
                             composed_kernels,
                         )
                         # If _weights_path still isn't defined, prepend it after imports
@@ -578,7 +598,7 @@ async def main():
 
     # Profile baseline
     print("Profiling baseline...")
-    baseline_rtol = 1e-2 if is_level2 else 1e-3
+    baseline_rtol = adaptive_rel_tol(problem)  # 自适应：level2/level1大K→1e-2，level1小算子→1e-3
     baseline_result = triton_profile(initial_code, problem, timeout_seconds=config.get("timeout_seconds", 300), rel_tol=baseline_rtol)
     baseline_hw_metrics = None
     if baseline_result.latency_ms is not None:
@@ -590,7 +610,27 @@ async def main():
             print(f"Baseline HW metrics collected: {len(baseline_hw_metrics)} fields")
     else:
         print(f"Baseline error: {baseline_result.error}")
-        sys.exit(1)
+        # Composed kernel 验证失败（kernel bug 或 reference bug）→ 回退 reference baseline
+        # (initial.py)，让 search 继续（run_search_episode 检测非 Triton 会二次生成 v3）。
+        # 避免单题 composed kernel 失败直接 sys.exit 拖垮整题。
+        ref_path = config["initial_solution"]
+        ref_code = open(ref_path).read() if Path(ref_path).exists() else ""
+        if ref_code and ref_code != initial_code:
+            print(f"Falling back to reference baseline ({ref_path})...")
+            initial_code = ref_code
+            initial_path = ref_path
+            baseline_result = triton_profile(initial_code, problem, timeout_seconds=config.get("timeout_seconds", 300), rel_tol=baseline_rtol)
+            baseline_hw_metrics = None
+            if baseline_result.latency_ms:
+                if config.get("hw_profiler", {}).get("backend") != "noop":
+                    profiler = _get_profiler(config)
+                    baseline_hw_metrics = profiler.profile(initial_code, problem, config)
+                print(f"Reference baseline latency: {baseline_result.latency_ms:.4f} ms")
+            else:
+                print(f"Reference baseline also failed: {baseline_result.error}")
+                sys.exit(1)
+        else:
+            sys.exit(1)
     # Clear CUDA memory after baseline profiling
     import torch as _torch
     _torch.cuda.empty_cache()
@@ -646,6 +686,8 @@ async def main():
     with open(final_path, "w") as f:
         json.dump(final_data, f, indent=2)
 
+    print(f"\n=== Token usage ===")
+    print(f"  prompt={TOKEN_USAGE['prompt']} completion={TOKEN_USAGE['completion']} total={TOKEN_USAGE['prompt']+TOKEN_USAGE['completion']} calls={TOKEN_USAGE['calls']}")
     print(f"\n=== Done ===")
     print(f"Results saved to {final_path}")
     for c in candidates:

@@ -124,6 +124,39 @@ class Problem:
     reference: str       # Python source of reference implementation, must define ref(*inputs) -> outputs
 
 
+def adaptive_rel_tol(problem: "Problem") -> float:
+    """容差按数值特性自适应。
+    - level2（nn.Module，TF32 + 大 K 累积误差）：1e-2
+    - level1 大归约维（任一 input 维 > 1e5，fp32 累加 10万+ 次误差）：1e-2
+    - level1 小算子：1e-3（严格抓 elementwise bug）
+
+    大 K 放宽正当性：fp32 累加 N 次的物理误差 ~sqrt(N)*eps，N=1e5 时已超 1e-3；
+    1e-2 仍能区分精度极限(<0.01)与真 bug(通常>0.05)。详见 work-log 2026-06-21。
+    """
+    ref = problem.reference or ""
+    if "nn.Module" in ref or "Model(" in ref:
+        return 1e-2
+    max_dim = 0
+    for inp in (problem.inputs or []):
+        for d in (inp.get("shape") or []):
+            if isinstance(d, int) and d > max_dim:
+                max_dim = d
+    return 1e-2 if max_dim > 100_000 else 1e-3
+
+
+# 全局 token 用量累积（验证 skill 瘦身等优化的实际 token 节省）
+TOKEN_USAGE = {"prompt": 0, "completion": 0, "calls": 0}
+
+
+def record_usage(resp) -> None:
+    """Accumulate LLM token usage from a completion response."""
+    u = getattr(resp, "usage", None)
+    if u:
+        TOKEN_USAGE["prompt"] += getattr(u, "prompt_tokens", 0) or 0
+        TOKEN_USAGE["completion"] += getattr(u, "completion_tokens", 0) or 0
+        TOKEN_USAGE["calls"] += 1
+
+
 @dataclass
 class ValidationResult:
     success: bool
@@ -153,11 +186,8 @@ def _l2norm_allclose(v_k: np.ndarray, v_r: np.ndarray, rel_tol: float = 1e-5) ->
 
 
 def _extract_expanded_reference(source: str) -> str:
-    """Extract the expanded reference section if present, otherwise return full source."""
-    marker = "# --- EXPANDED REFERENCE ---"
-    idx = source.find(marker)
-    if idx != -1:
-        return source[idx + len(marker):].strip()
+    """返回完整 reference（含 Model 类 + run）。
+    通用 run() 调 Model.forward()，需要 Model 类，不能截断 expanded 段（截断会丢 Model）。"""
     return source
 
 
@@ -290,8 +320,19 @@ def benchmark(
         cache_clear.zero_()
         fn(*args)
 
-    # Timed iterations
+    # Adaptive reps: 慢 kernel 减少重复次数，避免 search 阶段验证累积超时
+    # （40ms kernel 的 100 reps ≈ 4.4s → 25 reps ≈ 1s；快 kernel 不受影响）
     torch.cuda.synchronize(device)
+    cache_clear.zero_()
+    start.record()
+    fn(*args)
+    end.record()
+    torch.cuda.synchronize(device)
+    single_ms = start.elapsed_time(end)
+    if single_ms > 10:
+        reps = min(reps, max(20, int(1000 / max(single_ms, 0.1))))
+
+    # Timed iterations
     times = []
     for _ in range(reps):
         cache_clear.zero_()

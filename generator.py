@@ -24,8 +24,10 @@ from triton_backend import (
     Problem,
     ValidationResult,
     _normalize_shape,
+    adaptive_rel_tol,
     anti_pytorch_check,
     compile_triton,
+    record_usage,
     run_isolated_validation,
     validate_problem_shapes,
 )
@@ -93,12 +95,9 @@ def _render(template: str, **kwargs) -> str:
 
 
 def _extract_expanded_reference(problem: Problem) -> str:
-    marker = "# --- EXPANDED REFERENCE ---"
-    source = problem.reference
-    idx = source.find(marker)
-    if idx != -1:
-        return source[idx + len(marker):].strip()
-    return source
+    """返回完整 reference（含 Model 类 + run）。
+    通用 run() 调 Model.forward()，需要 Model 类，不能截断 expanded 段（截断会丢 Model）。"""
+    return problem.reference
 
 
 def _validation_error_report(stage: str, validation: ValidationResult) -> str:
@@ -218,6 +217,7 @@ async def _chat(client, model, system, user, temperature=0.7, max_tokens=20000):
                 "content_filtered": finish_reason == "content_filter",
                 "reasoning_only": bool((not content) and reasoning_content),
             }
+            record_usage(resp)
             return content, metadata
         except Exception:
             if attempt == 4:
@@ -422,7 +422,7 @@ async def _worker_v2(
             kernel_source=code,
             reference_source=reference_source,
             problem=problem,
-            rel_tol=1e-2 if ("nn.Module" in problem.reference or "Model(" in problem.reference) else 1e-3,
+            rel_tol=adaptive_rel_tol(problem),
             abs_tol=1e-5,
             timeout_seconds=120,
             device="cuda",
@@ -729,7 +729,7 @@ async def _worker_v3(
             kernel_source=code,
             reference_source=reference_source,
             problem=problem,
-            rel_tol=1e-2 if ("nn.Module" in problem.reference or "Model(" in problem.reference) else 1e-3,
+            rel_tol=adaptive_rel_tol(problem),
             abs_tol=1e-5,
             timeout_seconds=120,
             device="cuda",
@@ -903,7 +903,7 @@ async def _worker(
             kernel_source=code,
             reference_source=reference_source,
             problem=problem,
-            rel_tol=1e-2 if ("nn.Module" in problem.reference or "Model(" in problem.reference) else 1e-3,
+            rel_tol=adaptive_rel_tol(problem),
             abs_tol=1e-5,
             timeout_seconds=120,
             device="cuda",
@@ -1134,7 +1134,9 @@ async def _generate_kernel_v2(
         if Path(skill_dir).exists():
             try:
                 skills = load_skills(skill_dir)
-                skill_contents = get_skill_contents(skills)
+                # 只塞 fundamental + example（~26KB），省掉 guide/implementation（73KB→26KB，省 65% token）
+                # guide 类（operator_guides 32KB / patterns_optimization 25KB）留给 search 的 unified_editor
+                skill_contents = get_skill_contents(skills, categories=["fundamental", "example"])
                 print(f"[Generator {mode_label}] Loaded {len(skills)} skills ({len(skill_contents)} chars)")
                 if v4_mode and "{skills_section}" in coder_system:
                     coder_system = coder_system.replace("{skills_section}", skill_contents)

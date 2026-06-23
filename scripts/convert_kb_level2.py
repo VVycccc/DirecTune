@@ -132,7 +132,7 @@ def load_model(source: str) -> tuple:
 def expand_sequential(state: dict, source: str) -> str:
     """For nn.Sequential models, generate explicit torch code with named weights."""
     # Parse forward method for layer structure
-    fwd_match = re.search(r'def forward\(self,\s*\w+\s*\):(.*?)(?=\n\w|\n# Test|\Z)', source, re.DOTALL)
+    fwd_match = re.search(r'def forward\(self,\s*[^)]*\):(.*?)(?=\n\w|\n# Test|\Z)', source, re.DOTALL)
     fwd_body = fwd_match.group(1).strip() if fwd_match else ""
 
     weight_vars = []
@@ -230,12 +230,25 @@ def _extract_layer_types(source: str) -> dict[str, str]:
     return layer_map
 
 
-def _layer_op_call(layer_class: str, var: str, bias_var: str | None) -> str | None:
+def _layer_op_call(layer_class: str, var: str, bias_var: str | None,
+                   model=None, attr: str | None = None, state: dict | None = None,
+                   base_key: str | None = None) -> str | None:
     """Return the appropriate ``_torch.nn.functional.*`` call for a layer type.
 
+    Reads real layer params (num_groups/normalized_shape/kernel_size/running stats)
+    from the model instance when available, instead of hardcoding defaults.
     Returns None if the layer type is unknown (caller should fall back).
     """
     lc = layer_class.lower()
+
+    def _inst():
+        if model is not None and attr:
+            try:
+                return getattr(model, attr)
+            except Exception:
+                return None
+        return None
+
     # Linear / Matmul
     if 'linear' in lc or 'gemm' in lc:
         if bias_var:
@@ -243,13 +256,20 @@ def _layer_op_call(layer_class: str, var: str, bias_var: str | None) -> str | No
         return f"    x = _torch.nn.functional.linear(x, {var})"
     # ConvTranspose{1,2,3}d
     if 'convtranspose' in lc:
-        # Determine 1d/2d/3d from class name
         for dim in ('3d', '2d', '1d'):
             if dim in lc:
                 break
         else:
             dim = '3d'
-        return f"    x = _torch.nn.functional.conv_transpose{dim}(x, {var}" + (f", {bias_var}" if bias_var else "") + ")"
+        inst = _inst()
+        args = f"x, {var}"
+        if bias_var:
+            args += f", {bias_var}"
+        for p in ('stride', 'padding', 'output_padding', 'dilation', 'groups'):
+            v = getattr(inst, p, None) if inst else None
+            if v is not None and v != 1:
+                args += f", {p}={v}"
+        return f"    x = _torch.nn.functional.conv_transpose{dim}({args})"
     # Conv{1,2,3}d
     if 'conv' in lc:
         for dim in ('3d', '2d', '1d'):
@@ -257,34 +277,57 @@ def _layer_op_call(layer_class: str, var: str, bias_var: str | None) -> str | No
                 break
         else:
             dim = '2d'
-        return f"    x = _torch.nn.functional.conv{dim}(x, {var}" + (f", {bias_var}" if bias_var else "") + ")"
-    # BatchNorm
+        inst = _inst()
+        args = f"x, {var}"
+        if bias_var:
+            args += f", {bias_var}"
+        for p in ('stride', 'padding', 'dilation', 'groups'):
+            v = getattr(inst, p, None) if inst else None
+            if v is not None and v != 1:
+                args += f", {p}={v}"
+        return f"    x = _torch.nn.functional.conv{dim}({args})"
+    # BatchNorm: training=False (eval) + 加载 running_mean/running_var from state_dict (was training=True, None stats)
     if 'batchnorm' in lc:
-        # Use training=True so batch_norm computes statistics from input
-        # (running_mean/running_var buffers aren't always available)
-        return f"    x = _torch.nn.functional.batch_norm(x, running_mean=None, running_var=None, weight={var}, bias={bias_var}, training=True)"
-    # GroupNorm
+        rm_var = rv_var = None
+        if state and base_key:
+            rm_key = base_key.replace('.weight', '.running_mean')
+            rv_key = base_key.replace('.weight', '.running_var')
+            if rm_key in state and rv_key in state:
+                rm_var = rm_key.replace('.', '_')
+                rv_var = rv_key.replace('.', '_')
+        if rm_var and rv_var:
+            return f"    x = _torch.nn.functional.batch_norm(x, running_mean={rm_var}, running_var={rv_var}, weight={var}, bias={bias_var}, training=False)"
+        return f"    x = _torch.nn.functional.batch_norm(x, running_mean=None, running_var=None, weight={var}, bias={bias_var}, training=False)"
+    # GroupNorm: num_groups from model (was hardcoded 1)
     if 'groupnorm' in lc:
-        return f"    x = _torch.nn.functional.group_norm(x, num_groups=1, weight={var}, bias={bias_var})"
-    # LayerNorm
+        inst = _inst()
+        ng = getattr(inst, 'num_groups', 1) if inst else 1
+        return f"    x = _torch.nn.functional.group_norm(x, num_groups={ng}, weight={var}, bias={bias_var})"
+    # LayerNorm: normalized_shape from model (was hardcoded x.shape[1:])
     if 'layernorm' in lc:
+        inst = _inst()
+        ns = getattr(inst, 'normalized_shape', None) if inst else None
+        if ns:
+            return f"    x = _torch.nn.functional.layer_norm(x, normalized_shape={list(ns)}, weight={var}, bias={bias_var})"
         return f"    x = _torch.nn.functional.layer_norm(x, normalized_shape=x.shape[1:], weight={var}, bias={bias_var})"
-    # MaxPool
-    if 'maxpool' in lc:
+    # MaxPool / AvgPool: kernel_size/stride/padding from model (was hardcoded kernel_size=2)
+    if 'maxpool' in lc or 'avgpool' in lc:
+        pool_type = 'max_pool' if 'maxpool' in lc else 'avg_pool'
         for dim in ('3d', '2d', '1d'):
             if dim in lc:
                 break
         else:
             dim = '3d'
-        return f"    x = _torch.nn.functional.max_pool{dim}(x, kernel_size=2)"
-    # AvgPool
-    if 'avgpool' in lc:
-        for dim in ('3d', '2d', '1d'):
-            if dim in lc:
-                break
-        else:
-            dim = '3d'
-        return f"    x = _torch.nn.functional.avg_pool{dim}(x, kernel_size=2)"
+        inst = _inst()
+        ks = getattr(inst, 'kernel_size', 2) if inst else 2
+        st = getattr(inst, 'stride', None) if inst else None
+        pd = getattr(inst, 'padding', 0) if inst else 0
+        args = f"kernel_size={ks}"
+        if st is not None:
+            args += f", stride={st}"
+        if pd:
+            args += f", padding={pd}"
+        return f"    x = _torch.nn.functional.{pool_type}{dim}(x, {args})"
     return None
 
 
@@ -319,7 +362,7 @@ def _safe_replace_torch(line: str) -> str:
     return re.sub(r'(?<!_)torch\.', '_torch.', line)
 
 
-def generate_generic_expanded(state: dict, source: str, model=None) -> str:
+def generate_generic_expanded(state: dict, source: str, model=None, input_names: list | None = None) -> str:
     """Generic expanded reference: load weights, show explicit torch ops."""
 
     # Build layer-type mapping from __init__
@@ -352,7 +395,7 @@ def generate_generic_expanded(state: dict, source: str, model=None) -> str:
                 except Exception:
                     pass
 
-    fwd_match = re.search(r'def forward\(self,\s*\w+\s*\):(.*?)(?=\n\w|\n# Test|\n\w+ = |\ndef |\Z)', source, re.DOTALL)
+    fwd_match = re.search(r'def forward\(self,\s*[^)]*\):(.*?)(?=\n\w|\n# Test|\n\w+ = |\ndef |\Z)', source, re.DOTALL)
     fwd_lines = []
     if fwd_match:
         body = fwd_match.group(1)
@@ -419,6 +462,7 @@ def generate_generic_expanded(state: dict, source: str, model=None) -> str:
                     if entry.get('type') == 'raw_param':
                         # Raw nn.Parameter: replace self.X with the local weight variable
                         fixed = line.replace(f'self.{base}', entry['var'])
+                        fixed = _safe_replace_torch(fixed)  # torch.min/max/... → _torch. (68: torch.min(x, self.constant))
                         ops_code.append(f"    {fixed}")
                         seen_layers.add(base)
                         matched = True
@@ -427,7 +471,7 @@ def generate_generic_expanded(state: dict, source: str, model=None) -> str:
                         seen_layers.add(base)
                         # Use layer-type mapping to emit the correct F.* call
                         lc = layer_types.get(base, '')
-                        call_code = _layer_op_call(lc, entry['var'], entry.get('bias_var'))
+                        call_code = _layer_op_call(lc, entry['var'], entry.get('bias_var'), model, base, state, entry['key'])
                         if call_code is not None:
                             ops_code.append(call_code)
                         elif entry['type'] == 'linear':
@@ -447,13 +491,42 @@ def generate_generic_expanded(state: dict, source: str, model=None) -> str:
                         fixed = fixed.replace(f'self.{base}', entry['var'])
                         replaced_any = True
                 # Replace self.X() calls with F.* equivalents for activation/pooling modules
+                def _layer_extra(attr_name, lc_name):
+                    """从 model 实例读层参数（LeakyReLU negative_slope / Softmax dim / 池化 kernel_size...）"""
+                    if model is None:
+                        return ''
+                    try:
+                        inst = getattr(model, attr_name)
+                    except Exception:
+                        return ''
+                    if lc_name == 'LeakyReLU':
+                        return f', negative_slope={getattr(inst, "negative_slope", 0.01)}'
+                    if lc_name == 'Hardtanh':
+                        mn = getattr(inst, 'min_val', -1)
+                        mx = getattr(inst, 'max_val', 1)
+                        return f', min_val={mn}, max_val={mx}'
+                    if lc_name == 'Softmax':
+                        dim = getattr(inst, 'dim', None)
+                        return f', dim={dim}' if dim is not None else ''
+                    if 'Pool' in lc_name:
+                        ks = getattr(inst, 'kernel_size', 2)
+                        st = getattr(inst, 'stride', None)
+                        pd = getattr(inst, 'padding', 0)
+                        args = f', kernel_size={ks}'
+                        if st is not None:
+                            args += f', stride={st}'
+                        if pd:
+                            args += f', padding={pd}'
+                        return args
+                    return ''
+
                 for attr, lc in layer_types.items():
                     if f'self.{attr}' not in fixed:
                         continue
                     new_fixed = None
-                    # For activation layers: self.relu(x) → F.relu(x)
+                    # For activation layers: self.relu(x) → F.relu(x)，带层参数
                     if lc == 'LeakyReLU':
-                        new_fixed = _replace_self_call(fixed, attr, '_torch.nn.functional.leaky_relu')
+                        new_fixed = _replace_self_call(fixed, attr, '_torch.nn.functional.leaky_relu', extra_args=_layer_extra(attr, lc))
                     elif lc == 'ReLU':
                         new_fixed = _replace_self_call(fixed, attr, '_torch.relu')
                     elif lc == 'Sigmoid':
@@ -464,22 +537,26 @@ def generate_generic_expanded(state: dict, source: str, model=None) -> str:
                         new_fixed = _replace_self_call(fixed, attr, '_torch.nn.functional.gelu')
                     elif lc == 'Mish':
                         new_fixed = _replace_self_call(fixed, attr, '_torch.nn.functional.mish')
+                    elif lc == 'Hardtanh':
+                        new_fixed = _replace_self_call(fixed, attr, '_torch.nn.functional.hardtanh', extra_args=_layer_extra(attr, lc))
+                    elif lc == 'HardSwish':
+                        new_fixed = _replace_self_call(fixed, attr, '_torch.nn.functional.hardswish')
                     elif lc == 'Softmax':
-                        new_fixed = _replace_self_call(fixed, attr, '_torch.softmax')
+                        new_fixed = _replace_self_call(fixed, attr, '_torch.softmax', extra_args=_layer_extra(attr, lc))
                     elif 'MaxPool' in lc:
                         for d in ('3d', '2d', '1d'):
                             if d in lc:
                                 break
                         else:
                             d = '3d'
-                        new_fixed = _replace_self_call(fixed, attr, f'_torch.nn.functional.max_pool{d}', extra_args=', kernel_size=2')
+                        new_fixed = _replace_self_call(fixed, attr, f'_torch.nn.functional.max_pool{d}', extra_args=_layer_extra(attr, lc))
                     elif 'AvgPool' in lc:
                         for d in ('3d', '2d', '1d'):
                             if d in lc:
                                 break
                         else:
                             d = '3d'
-                        new_fixed = _replace_self_call(fixed, attr, f'_torch.nn.functional.avg_pool{d}', extra_args=', kernel_size=2')
+                        new_fixed = _replace_self_call(fixed, attr, f'_torch.nn.functional.avg_pool{d}', extra_args=_layer_extra(attr, lc))
                     if new_fixed is not None:
                         fixed = new_fixed
                         replaced_any = True
@@ -498,56 +575,58 @@ def generate_generic_expanded(state: dict, source: str, model=None) -> str:
         if matched:
             continue
         if 'torch.relu' in line:
-            ops_code.append("    x = _torch.relu(x)")
+            ops_code.append(f"    {_safe_replace_torch(line.strip())}")
         elif 'torch.sigmoid' in line:
-            ops_code.append("    x = _torch.sigmoid(x)")
+            ops_code.append(f"    {_safe_replace_torch(line.strip())}")
         elif 'torch.tanh' in line:
-            ops_code.append("    x = _torch.tanh(x)")
+            ops_code.append(f"    {_safe_replace_torch(line.strip())}")
         elif 'torch.softmax' in line:
-            ops_code.append("    x = _torch.softmax(x, dim=-1)")
+            ops_code.append(f"    {_safe_replace_torch(line.strip())}")
         elif 'torch.clamp' in line:
-            ops_code.append(f"    {line.strip().replace('torch.', '_torch.')}")
+            ops_code.append(f"    {_safe_replace_torch(line.strip())}")
         elif 'torch.logsumexp' in line:
-            ops_code.append(f"    {line.strip().replace('torch.', '_torch.')}")
+            ops_code.append(f"    {_safe_replace_torch(line.strip())}")
         elif 'torch.sum' in line:
-            ops_code.append(f"    {line.strip().replace('torch.', '_torch.')}")
+            ops_code.append(f"    {_safe_replace_torch(line.strip())}")
         elif 'mish' in line.lower() or 'nn.functional.mish' in line:
-            ops_code.append("    x = _torch.nn.functional.mish(x)")
+            ops_code.append(f"    {_safe_replace_torch(line.strip())}")
         elif 'torch.' in line:
-            ops_code.append(f"    {line.strip().replace('torch.', '_torch.')}")
+            ops_code.append(f"    {_safe_replace_torch(line.strip())}")
+        elif re.match(r'\s*[\w,\s]+\s*=\s*x(?:\.|\s*$)', line):
+            # 赋值引用 x：residual 保存原始输入 (original_x = x / x.clone().detach()) + 多变量解包 (b,c,d = x.shape)
+            ops_code.append(f"    {_safe_replace_torch(line.strip())}")
         elif 'x = x -' in line or 'x = x +' in line or 'x = x *' in line or 'x = x /' in line:
             ops_code.append(f"    {line.strip()}")
         elif 'return x' in line:
             ops_code.append("    return x")
 
+    if input_names is None:
+        input_names = ['x']
+    run_sig = ', '.join(input_names)
+    first_input = input_names[0]
+    # 通用 reference：直接调 Model.forward()（PyTorch 算，无需逐 op 展开，任何 op 组合都对）
     expanded = f'''
 # --- EXPANDED REFERENCE ---
-# The actual computation performed by Model.forward().
-# Triton kernel should implement equivalent operations using the weight tensors below.
-
+# run() 调用原始 Model.forward() 作为验证 ground truth（PyTorch 保证正确）。
+# 写 Triton kernel 时注意：
+#   - 不要照抄 nn.Module / Model.load_state_dict（anti_pytorch_check 禁止）
+#   - 权重从 _weights_path 用 torch.load 加载并缓存（首次 load 后复用，避免每次 load 慢 20×）
+#   - 权重 key 对应 Model.__init__ 的 self.xxx（如 self.gemm.weight → _weights['gemm.weight']）
 import torch as _torch
+
 _weights_path = "{_weights_path_marker}"
-_weights = None
-_device = None
+_model_cache = None
+_model_device = None
 
-def _init_weights(device):
-    global _weights, _device
-    _weights = {{k: v.to(device) for k, v in _torch.load(_weights_path, map_location='cpu', weights_only=True).items()}}
-
-def run(x):
-    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):
-        _init_weights(x.device)
+def run({run_sig}):
+    global _model_cache, _model_device
+    if _model_cache is None or _model_device != str({first_input}.device):
+        _model_cache = Model(*get_init_inputs())
+        _model_cache.load_state_dict(_torch.load(_weights_path, map_location='cpu', weights_only=True))
+        _model_cache = _model_cache.to({first_input}.device).eval()
+        _model_device = str({first_input}.device)
+    return _model_cache({run_sig})
 '''
-    for key in sorted(state.keys()):
-        var = key.replace('.', '_')
-        shape = list(state[key].shape)
-        expanded += f"    {var} = _weights['{key}']  # {shape}\n"
-
-    if ops_code:
-        expanded += '\n' + '\n'.join(ops_code) + '\n'
-    else:
-        expanded += '\n    return x\n'
-
     return expanded
 
 
@@ -565,6 +644,27 @@ def process_one(filepath: str, out_dir: str) -> dict | None:
         source = f.read()
 
     inp_shape = get_input_shape(source)
+
+    # 解析 forward 参数名（多输入支持，如 forward(self, x, y)）
+    fwd_params_match = re.search(r'def forward\(self,\s*([^)]*)\)', source)
+    input_names = ['x']
+    if fwd_params_match:
+        params = [p.strip().split(':')[0].strip() for p in fwd_params_match.group(1).split(',') if p.strip()]
+        if params:
+            input_names = params
+
+    # 多输入 shapes：动态执行 get_inputs() 拿所有 tensor shapes（单输入用 inp_shape）
+    input_shapes = [inp_shape]
+    if len(input_names) > 1:
+        try:
+            ns = {}
+            exec(compile(source, '<kb>', 'exec'), ns)
+            gis = ns.get('get_inputs')
+            if gis:
+                ts = gis()
+                input_shapes = [list(t.shape) for t in ts]
+        except Exception:
+            input_shapes = [inp_shape] * len(input_names)
 
     # Load model and extract weights
     try:
@@ -584,10 +684,7 @@ def process_one(filepath: str, out_dir: str) -> dict | None:
 
     # Generate expanded reference with explicit weight access
     if state_dict:
-        if 'Sequential' in source and 'self.network' in source:
-            expanded = expand_sequential(state_dict, source)
-        else:
-            expanded = generate_generic_expanded(state_dict, source, model)
+        expanded = generate_generic_expanded(state_dict, source, model, input_names)
     else:
         expanded = source
 
@@ -604,7 +701,7 @@ def process_one(filepath: str, out_dir: str) -> dict | None:
     problem = {
         "name": f"l2_{name}" if "level2" in str(filepath) else f"l3_{name}",
         "op_type": "fusion",
-        "inputs": [{"name": "x", "shape": inp_shape, "dtype": "float32"}],
+        "inputs": [{"name": input_names[i], "shape": input_shapes[i] if i < len(input_shapes) else inp_shape, "dtype": "float32"} for i in range(len(input_names))],
         "outputs": [{"name": "output", "shape": None, "dtype": "float32"}],
         "reference": ref_source,
     }

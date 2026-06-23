@@ -39,30 +39,22 @@ def get_init_inputs():
 #   batch_norm.num_batches_tracked: [] (int64)
 
 # --- EXPANDED REFERENCE ---
-# The actual computation performed by Model.forward().
-# Triton kernel should implement equivalent operations using the weight tensors below.
-
+# run() 调用原始 Model.forward() 作为验证 ground truth（PyTorch 保证正确）。
+# 写 Triton kernel 时注意：
+#   - 不要照抄 nn.Module / Model.load_state_dict（anti_pytorch_check 禁止）
+#   - 权重从 _weights_path 用 torch.load 加载并缓存（首次 load 后复用，避免每次 load 慢 20×）
+#   - 权重 key 对应 Model.__init__ 的 self.xxx（如 self.gemm.weight → _weights['gemm.weight']）
 import torch as _torch
-_weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level2/15_ConvTranspose3d_BatchNorm_Subtract_weights.pt"
-_weights = None
-_device = None
 
-def _init_weights(device):
-    global _weights, _device
-    _weights = {k: v.to(device) for k, v in _torch.load(_weights_path, map_location='cpu', weights_only=True).items()}
+_weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level2/15_ConvTranspose3d_BatchNorm_Subtract_weights.pt"
+_model_cache = None
+_model_device = None
 
 def run(x):
-    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):
-        _init_weights(x.device)
-    batch_norm_bias = _weights['batch_norm.bias']  # [32]
-    batch_norm_num_batches_tracked = _weights['batch_norm.num_batches_tracked']  # []
-    batch_norm_running_mean = _weights['batch_norm.running_mean']  # [32]
-    batch_norm_running_var = _weights['batch_norm.running_var']  # [32]
-    batch_norm_weight = _weights['batch_norm.weight']  # [32]
-    conv_transpose_bias = _weights['conv_transpose.bias']  # [32]
-    conv_transpose_weight = _weights['conv_transpose.weight']  # [16, 32, 3, 3, 3]
-
-    x = _torch.nn.functional.conv_transpose3d(x, conv_transpose_weight, conv_transpose_bias)
-    x = _torch.nn.functional.batch_norm(x, running_mean=None, running_var=None, weight=batch_norm_weight, bias=batch_norm_bias, training=True)
-    x = x - _torch.mean(x, dim=(2, 3, 4), keepdim=True)  # Subtract mean along spatial dimensions
-    return x
+    global _model_cache, _model_device
+    if _model_cache is None or _model_device != str(x.device):
+        _model_cache = Model(*get_init_inputs())
+        _model_cache.load_state_dict(_torch.load(_weights_path, map_location='cpu', weights_only=True))
+        _model_cache = _model_cache.to(x.device).eval()
+        _model_device = str(x.device)
+    return _model_cache(x)

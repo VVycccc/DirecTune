@@ -486,7 +486,10 @@ async def main_episodic():
                 if not ref_code:
                     continue
                 plan = f"Implement {sg['type']} subgraph: {sg.get('ops',[])}"
-                result = await gen_kernel(problem, ref_code, plan, config)
+                # level2 dispatch 用 v3（akg 的 ModelNew 与子图 def ref()+frozen 权重不兼容）
+                dispatch_config = dict(config)
+                dispatch_config["gen_mode"] = "v3"
+                result = await gen_kernel(problem, ref_code, plan, dispatch_config)
                 if result:
                     sub_kernels.append({"id": sg["id"], "code": result["code"], "latency_ms": result.get("latency_ms")})
 

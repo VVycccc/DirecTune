@@ -16,7 +16,17 @@ Combine the following Triton kernels into a single end-to-end implementation.
 4. Each subgraph kernel's `kernel_function(x, ...)` should be called with the appropriate arguments
 5. All tensor allocations and grid calculations should be inside `run()`
 6. Do NOT use any PyTorch compute operations (torch.matmul, torch.nn, etc.) — all computation must be in Triton kernels
-7. CRITICAL — Weight handling: at the top of `run()`, load all weights from `_weights_path` using `torch.load(_weights_path, map_location='cuda', weights_only=True)`. Then extract and pass the correct subset to each sub-kernel's call. The weight_keys column above tells you which weight keys each sub-kernel needs.
+7. CRITICAL — Weight handling: 用模块级缓存加载权重，**绝对不要在 `run()` 里每次调用都 `torch.load`**（每次 load 数百 MB 会让 kernel 慢 20 倍以上，benchmark 失效）。在 `run()` 外定义 `_weights = None`，在 `run()` 内仅首次或 device 变化时 load 并缓存，然后从缓存取各 sub-kernel 需要的权重子集传入。`weight_keys` 列说明每个 sub-kernel 需要哪些 key。模板：
+
+```python
+_weights = None
+def run(x):
+    global _weights
+    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):
+        _weights = {k: v.to(x.device) for k, v in torch.load(_weights_path, map_location='cpu', weights_only=True).items()}
+    w = _weights['<key>']   # 按 weight_keys 取
+    # ... 调各 sub-kernel
+```
 8. Output only ONE ```python code block
 
 Generate the composed kernel:
