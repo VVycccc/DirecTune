@@ -35,15 +35,35 @@ def get_init_inputs():
 #   linear2.weight: [1024, 4096] (float32)
 #   linear2.bias: [1024] (float32)
 
-# --- EXPANDED REFERENCE ---
-# run() 调用原始 Model.forward() 作为验证 ground truth（PyTorch 保证正确）。
-# 写 Triton kernel 时注意：
-#   - 不要照抄 nn.Module / Model.load_state_dict（anti_pytorch_check 禁止）
-#   - 权重从 _weights_path 用 torch.load 加载并缓存（首次 load 后复用，避免每次 load 慢 20×）
-#   - 权重 key 对应 Model.__init__ 的 self.xxx（如 self.gemm.weight → _weights['gemm.weight']）
-import torch as _torch
+# --- EXPANDED REFERENCE (函数式，给 LLM 看) ---
+# Model.forward() 的函数式展开（_weights + _torch.nn.functional.*）。
+# LLM 写 Triton 时参考此函数式写法（torch.load(_weights_path) + 缓存 + 函数式计算）。
+# 验证用下方的 run()（通用，调 Model），不要照抄 nn.Module。
 
+import torch as _torch
 _weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level2/45_Gemm_Sigmoid_LogSumExp_weights.pt"
+_weights = None
+_device = None
+
+def _init_weights(device):
+    global _weights, _device
+    _weights = {k: v.to(device) for k, v in _torch.load(_weights_path, map_location='cpu', weights_only=True).items()}
+
+def ref_expanded(x):
+    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):
+        _init_weights(x.device)
+    linear1_bias = _weights['linear1.bias']  # [4096]
+    linear1_weight = _weights['linear1.weight']  # [4096, 2048]
+    linear2_bias = _weights['linear2.bias']  # [1024]
+    linear2_weight = _weights['linear2.weight']  # [1024, 4096]
+
+    x = _torch.nn.functional.linear(x, linear1_weight, linear1_bias)
+    x = _torch.sigmoid(x)
+    x = _torch.nn.functional.linear(x, linear2_weight, linear2_bias)
+    x = _torch.logsumexp(x, dim=1)  # compute LogSumExp over features per sample
+    return x
+
+# --- UNIVERSAL RUN (验证用，调 Model.forward) ---
 _model_cache = None
 _model_device = None
 

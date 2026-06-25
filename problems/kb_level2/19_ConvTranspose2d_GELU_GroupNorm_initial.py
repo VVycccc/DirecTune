@@ -36,15 +36,34 @@ def get_init_inputs():
 #   group_norm.weight: [64] (float32)
 #   group_norm.bias: [64] (float32)
 
-# --- EXPANDED REFERENCE ---
-# run() 调用原始 Model.forward() 作为验证 ground truth（PyTorch 保证正确）。
-# 写 Triton kernel 时注意：
-#   - 不要照抄 nn.Module / Model.load_state_dict（anti_pytorch_check 禁止）
-#   - 权重从 _weights_path 用 torch.load 加载并缓存（首次 load 后复用，避免每次 load 慢 20×）
-#   - 权重 key 对应 Model.__init__ 的 self.xxx（如 self.gemm.weight → _weights['gemm.weight']）
-import torch as _torch
+# --- EXPANDED REFERENCE (函数式，给 LLM 看) ---
+# Model.forward() 的函数式展开（_weights + _torch.nn.functional.*）。
+# LLM 写 Triton 时参考此函数式写法（torch.load(_weights_path) + 缓存 + 函数式计算）。
+# 验证用下方的 run()（通用，调 Model），不要照抄 nn.Module。
 
+import torch as _torch
 _weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level2/19_ConvTranspose2d_GELU_GroupNorm_weights.pt"
+_weights = None
+_device = None
+
+def _init_weights(device):
+    global _weights, _device
+    _weights = {k: v.to(device) for k, v in _torch.load(_weights_path, map_location='cpu', weights_only=True).items()}
+
+def ref_expanded(x):
+    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):
+        _init_weights(x.device)
+    conv_transpose_bias = _weights['conv_transpose.bias']  # [64]
+    conv_transpose_weight = _weights['conv_transpose.weight']  # [64, 64, 3, 3]
+    group_norm_bias = _weights['group_norm.bias']  # [64]
+    group_norm_weight = _weights['group_norm.weight']  # [64]
+
+    x = _torch.nn.functional.conv_transpose2d(x, conv_transpose_weight, conv_transpose_bias)
+    x = _torch.nn.functional.gelu(x)
+    x = _torch.nn.functional.group_norm(x, num_groups=1, weight=group_norm_weight, bias=group_norm_bias)
+    return x
+
+# --- UNIVERSAL RUN (验证用，调 Model.forward) ---
 _model_cache = None
 _model_device = None
 

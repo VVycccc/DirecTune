@@ -633,13 +633,32 @@ async def _handle_failure(
 
 
 def baseline_code_fallback(problem: Problem) -> str:
-    """Return the reference source for prompt injection.
+    """返回函数式展开段（ref_expanded），给 LLM 看。
 
-    For Level 2+ problems the expanded reference contains weight-loading
-    boilerplate (``_weights_path``, ``_init_weights``) that the generated
-    kernel needs to replicate.  We keep it so the Coder sees the pattern.
+    LLM 只看函数式展开（_weights + _torch.nn.functional.*），不看 nn.Module source
+    —— 避免照抄 nn.Linear/load_state_dict 触发 anti_pytorch 回归。
+    验证用 problem.reference 里的 run()（通用 Model(x)），不受此函数影响
+    （验证器找 ref/run，ref_expanded 永不被调用）。
+
+    - 有 EXPANDED + UNIVERSAL RUN 标记：返回 EXPANDED 段（_weights_path/_init_weights/ref_expanded）
+    - 有 EXPANDED 但无 UNIVERSAL RUN：返回 EXPANDED 段到末尾
+    - 无 EXPANDED 标记（level1 / 旧格式）：返回完整 reference（保持现有行为）
     """
-    return problem.reference.strip()
+    ref = problem.reference
+    expanded_marker = "# --- EXPANDED REFERENCE (函数式，给 LLM 看) ---"
+    expanded_marker_legacy = "# --- EXPANDED REFERENCE (shows actual computation) ---"
+
+    expanded_idx = ref.find(expanded_marker)
+    if expanded_idx < 0:
+        expanded_idx = ref.find(expanded_marker_legacy)
+    if expanded_idx < 0:
+        return ref.strip()  # level1 / 旧格式：无展开段，保持现有行为
+
+    universal_marker = "# --- UNIVERSAL RUN"
+    universal_idx = ref.find(universal_marker, expanded_idx)
+    if universal_idx > expanded_idx:
+        return ref[expanded_idx:universal_idx].strip()
+    return ref[expanded_idx:].strip()
 
 
 # ---------------------------------------------------------------------------

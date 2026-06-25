@@ -38,15 +38,36 @@ def get_init_inputs():
 #   conv.weight: [16, 3, 3, 3, 3] (float32)
 #   conv.bias: [16] (float32)
 
-# --- EXPANDED REFERENCE ---
-# run() 调用原始 Model.forward() 作为验证 ground truth（PyTorch 保证正确）。
-# 写 Triton kernel 时注意：
-#   - 不要照抄 nn.Module / Model.load_state_dict（anti_pytorch_check 禁止）
-#   - 权重从 _weights_path 用 torch.load 加载并缓存（首次 load 后复用，避免每次 load 慢 20×）
-#   - 权重 key 对应 Model.__init__ 的 self.xxx（如 self.gemm.weight → _weights['gemm.weight']）
-import torch as _torch
+# --- EXPANDED REFERENCE (函数式，给 LLM 看) ---
+# Model.forward() 的函数式展开（_weights + _torch.nn.functional.*）。
+# LLM 写 Triton 时参考此函数式写法（torch.load(_weights_path) + 缓存 + 函数式计算）。
+# 验证用下方的 run()（通用，调 Model），不要照抄 nn.Module。
 
+import torch as _torch
 _weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level2/48_Conv3d_Scaling_Tanh_Multiply_Sigmoid_weights.pt"
+_weights = None
+_device = None
+
+def _init_weights(device):
+    global _weights, _device
+    _weights = {k: v.to(device) for k, v in _torch.load(_weights_path, map_location='cpu', weights_only=True).items()}
+
+def ref_expanded(x):
+    if _weights is None or str(next(iter(_weights.values())).device) != str(x.device):
+        _init_weights(x.device)
+    bias = _weights['bias']  # [16, 1, 1, 1]
+    conv_bias = _weights['conv.bias']  # [16]
+    conv_weight = _weights['conv.weight']  # [16, 3, 3, 3, 3]
+    scaling_factor = _weights['scaling_factor']  # [16, 1, 1, 1]
+
+    x = _torch.nn.functional.conv3d(x, conv_weight, conv_bias)
+    x = x * scaling_factor 
+    x = _torch.tanh(x)
+    x = x * bias
+    x = _torch.sigmoid(x)
+    return x
+
+# --- UNIVERSAL RUN (验证用，调 Model.forward) ---
 _model_cache = None
 _model_device = None
 
