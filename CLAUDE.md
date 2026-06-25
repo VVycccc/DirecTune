@@ -547,5 +547,6 @@ v5 level2 generator 用 **v3**（非 AKG 前端），因 AKG 前端与 level2 `.
 - v3 在 GroupNorm/Softmax 上生成弱 → 难题组退化 reference
 - `akg_compare_test` 证明 AKG 前端**能**生成 level2 正确 Triton（给 AKG Model class，AKG 用 seed0 自对齐 Model↔ModelNew，绕过 .pt）
 
-### 下一步：shim（让 v5 level2 用 AKG 前端）
-做 shim 把 AKG `ModelNew(seed0)` 适配到 v5 `.pt` 权重 + `def run`，使 v5 level2 能用 AKG 前端（起点 = AKG 生成结果），重跑难题组验证追平。风险：LLM 生成的 ModelNew 层名可能和 Model 不一致 → `load_state_dict(.pt)` key 不匹配。
+### shim 已实现（2026-06-26）：v5 level2 用 AKG 前端，成功率追平 AKG
+`generator.py:_generate_kernel_akg` 加 shim：注入 task_desc（Model class + get_init_inputs）+ `load_state_dict(.pt)` 到 Model 后**按参数顺序+形状 zip copy** 到 ModelNew（绕过 ModelNew 改层名导致 `load_state_dict` key 不匹配）+ `def run(x, *args)` 缓存 `_MODEL`（修复 `_patch_device_in_source` 对 `def run(*args)` 注入 `_dev=x.device` 的 NameError）。`main.py:234` level2 二次生成 gen_mode `v3`→`akg`。
+**结果**：v5 成功率 8/12→**11/12（追平 AKG）**，难题组 3/4 生成 Triton（30 追平 1.67×、37 反超 1.92×、99 追平 1.72×，28 多输入接口 bug 除外），加速比 v5 geomean 2.30× vs AKG 1.51×（提升 1.53×，v5 胜 8/10）。

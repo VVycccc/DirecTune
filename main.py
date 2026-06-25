@@ -227,12 +227,11 @@ async def run_search_episode(
         print("  Initial kernel is not Triton — generating via Generator...")
         try:
             from generator import generate_kernel as _gen
-            # level2 也用 v3：akg 的 ModelNew 范式（manual_seed 重建权重 + 需 get_init_inputs）
-            # 与 level2 的 run()/def ref() + frozen .pt 权重两层不兼容，会产出跑不起来的代码。
-            # v3 的 baseline_code_fallback 让 Coder 复制 reference 的 _weights_path 加载模式，
-            # 且 run_isolated_validation 透传 weights，数值与 frozen 权重对齐。
+            # level2 用 akg 前端 + shim：_generate_kernel_akg 的 shim 把 ModelNew(seed0) 适配到
+            # .pt 权重（按参数顺序+形状 copy 绕过层名不匹配）+ def run，使起点 = AKG 生成结果。
+            # 自测 30 题 GroupNorm：v3 退化 reference(1.0×) → akg+shim 1.47× 验证通过。
             gen_config = dict(config)
-            gen_config["gen_mode"] = "v3"
+            gen_config["gen_mode"] = "akg"
             plan = "Generate a correct, high-performance Triton kernel for this computation"
             gen_result = await _gen(problem, candidates[0]["code"], plan, gen_config)
             if gen_result and gen_result.get("code"):

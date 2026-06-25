@@ -1380,15 +1380,34 @@ async def _generate_kernel_akg(
 
                 print(f"[Generator AKG] PASSED in {elapsed:.1f}s, code={len(final_code)} chars")
 
-                # AKG outputs ModelNew class; wrap with def run() for our verifier
+                # AKG outputs ModelNew class; shim with def run() for our verifier.
+                # 关键：用 .pt frozen 权重覆盖 ModelNew 的 manual_seed(0) 权重（按参数顺序+形状
+                # copy，绕过 ModelNew 改层名导致 load_state_dict key 不匹配），使 ModelNew 权重
+                # 与 v5 reference(.pt seed42) 对齐，run_isolated_validation 能通过。
                 if "class ModelNew" in final_code and "def run(" not in final_code:
-                    final_code = final_code + """
+                    import re as _re
+                    _wp_match = _re.search(r"_weights_path\s*=\s*['\"]([^'\"]+)['\"]", problem.reference)
+                    _wp = _wp_match.group(1) if _wp_match else ""
+                    final_code = final_code + f"""
 
-def run(*args):
-    init_args = get_init_inputs()
-    model = ModelNew(*init_args)
-    model = model.to(args[0].device)
-    return model(*args)
+# --- accelopt shim (.pt weights aligned, cached) ---
+{task_desc}
+
+_weights_path = "{_wp}"
+_MODEL = None
+def run(x, *args):
+    global _MODEL
+    if _MODEL is None:
+        torch.manual_seed(0)
+        _MODEL = ModelNew(*get_init_inputs())
+        _ref = Model(*get_init_inputs())
+        _ref.load_state_dict(torch.load(_weights_path, map_location='cpu', weights_only=True))
+        _rp = list(_ref.parameters()); _np = list(_MODEL.parameters())
+        for _pn, _pr in zip(_np, _rp):
+            if _pn.shape == _pr.shape:
+                _pn.data.copy_(_pr.data)
+        _MODEL = _MODEL.to(x.device).eval()
+    return _MODEL(x, *args)
 """
 
                 # Benchmark via accelopt's triton_backend
