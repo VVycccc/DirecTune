@@ -150,6 +150,64 @@ main.py
 - 移除每轮 summarizer：`_build_experiences_from_results()` 从 change_description 产 experience，记忆层靠 episode 边界蒸馏（optimize_loop 零改动）
 - `search_mode: classic` 保留 v4 三角色路径供消融
 
+#### 增量编辑执行流程（`agents.py:854 unified_editor` → `:771 _unified_edit_one`）
+
+输入 `candidates` 均为已验证正确的 baseline 内核。准备两套 prompt：增量用 `system`（triton_api_ref + skill_context + lessons + 硬件指标解读，`_build_unified_system:682`），回退用 `full_rewrite_system`（skill + executor_system.txt，`:886`）。
+
+```
+for each candidate (baseline 内核):
+├─ 阶段1 并行采样: _gather_llm async.gather 发 breadth 个 LLM 调用 (temp=0.7)    :910
+│              每个产 JSON {modifications:[{old_string,new_string,replace_all,anchor}]}
+└─ 阶段2 串行验证: _unified_edit_one (CUDA 不并发安全)                            :916
+     ├─ 解析 parse_modifications(resp)                                            :791
+     ├─ 应用 DiffApplier.apply_modifications (4级匹配→替换)                       :793
+     │    diff.success(applied_count>0)? ──否──→ 全量重写回退
+     ├─ 验证 _verify_code (anti_pytorch + compile + correctness + benchmark)    :798
+     │    compiled & correct? ──否──→ 全量重写回退
+     ├─ 通过 → 返回 edit_mode="incremental" (+NCU hw_metrics)                   :801
+     │
+     └─ 全量重写回退 (最多 unified_fail_threshold 次):                           :813
+          切 executor_system prompt (产完整代码, 非patch) + temp=0.3
+          user 拼入失败代码 + 错误 (truncate_error_log)
+          _verify_code 共享关卡 → 通过返回 edit_mode="full_rewrite"
+          全失败 → 返回 error (baseline 字节不动)
+│
+select_candidates: 过滤 error/latency=None → 按(baseline,branch)分组选最快 → top-k   search.py:13
+```
+
+#### CodeMatcher 4 级匹配（`fix_code_gen.py:67`）
+
+LLM 凭记忆写的 old_string 常与 baseline 有空白/缩进差异，4 级 fallback 提高匹配率（避免频繁回退全量重写）：
+- L1 exact（`str.find`）/ L2 trimmed（逐行 strip 滑窗）/ L3 whitespace_normalized（连续空白压单空格）/ L4 fuzzy（SequenceMatcher ≥0.8 **且** best−second ≥0.1 confidence gap 防歧义）
+- 辅助：`anchor`（多处相似只改一处时先定位锚点）、`replace_all`、`_detect_conflicts`（old_string 互相包含时警告）
+- `match_levels` 记录用了哪级匹配，进结果供调试 + experience（实例：`ue_0_1 ✓ incremental (match={'exact': 2})`）
+
+#### 动态 skill 检索（`agents.py:366 _load_skill_context_dynamic`）
+
+复用 AKG `OperatorSkillCatalog.filter_by_context`（`akg_frontend/.../operator_skill_catalog.py`），7 个 filter AND 过滤：backend / dsl / framework / hardware / operator_type / category_include / category_exclude。**全 fail-open**：context 或 skill 无该字段即放行，只有两边都有值且不匹配才拒绝。
+- `_derive_op_type`（`agents.py:340`）重读 problem JSON 拿 op_type（绕过 Problem 丢弃 op_type 的 bug）+ 词表映射（gemm→matmul / reduction→reduce，对齐 AKG 的 operator_patterns）
+- 实例：op_type=matmul 时，operator_patterns 标了 attention/elementwise/reduce 的 3 个 skill 被过滤，13→10（basics 标 "all" 放行，未标 operator_patterns 的 7 个 fail-open 放行）
+- ⚠️ 隐患：`render_as_markdown` 的 by_cat 只认 {fundamental,reference,guide,example,case}，而 13 个 skill 的 category 是 fundamental/implementation/example/method/fix——implementation/method/fix 类的 content 可能被 render 丢弃。实际注入 prompt 的 content 或少于 coarse_filter 数量，建议跑一次打印 render 输出长度确认（可能解释"search 改进有限"）。
+
+**AKG 归属**（Search 阶段对 AKG 的依赖比 Generator 轻得多）:
+
+| 组件 | 归属 | 耦合方式 |
+|------|------|---------|
+| skill 内容（13 个 SKILL.md）+ 检索机制（Catalog + 7 filter + render） | AKG | **直接 import** akg_frontend/，运行时依赖 |
+| 增量编辑工具（`fix_code_gen.py` CodeMatcher/DiffApplier） | AKG diff_utils.py **移植** | 已脱离 AKG 包，版权 accelopt |
+| unified_editor prompt + NCU 反馈 + lessons + op_type 适配 | accelopt 自己 | — |
+
+对比：Generator 阶段 Coder/Conductor/Verifier/FixCodeGen/Skill 全是 vendored AKG 直接 import；Search 只复用 skill + 增量编辑两样，prompt 和反馈环自己写（因要对接 NCU + episode 经验 + RTX 3090，AKG 没有）。去 AKG 依赖时 `fix_code_gen` 不用动，skill 检索需自重写 catalog。
+
+#### 正确率保证机制
+
+增量编辑不"保证改对"，保证"不退化"：
+- baseline 已验证正确，增量只替换 old_string，**未改部分天然正确**（接口/helper/imports/索引原封保留）
+- 每次改动过 `_verify_code` **共享关卡**（增量与全量重写同一套：anti_pytorch → compile → correctness → benchmark），不过即丢弃
+- **champion 兜底**（`episode_store`）：只接受 >1% 改进且 correct，某轮全失败保留旧 champion
+- 缩小改动表面积 = 降低弱模型改坏对的代码的概率（治 v4 "全量重写改坏原本对的代码"）
+- 局限：保证"不比 baseline 差"，不保证"一定改进"；old_string 4 级匹配全失败 → 回退全量重写
+
 ## 模块职责
 
 | 文件 | 职责 | 行数 |
@@ -466,3 +524,28 @@ _worker()
 3. **正确性保证** — 返回的 code 必须是已经过验证的正确 Triton 内核
 4. **延迟测量** — latency_ms 必须通过 CUDA event 等可靠方式测出
 5. **异步** — 保持 `async`，内部 LLM 调用使用 `asyncio.sleep` 做指数退避重试
+
+---
+
+## v5 vs 原始 AKG 对拍工作流（2026-06-25）
+
+### 工作流
+- `akg_compare_test.py`：AKG 侧，`LangGraphTask(task_type="profile")` 让 verifier 节点跑 `run_profile`，接住 `coder_code` + `profile_res`（speedup）。`bridge_model_config`（config.yaml → AIKG_* env，绕过 .akg/settings.json 的 deepseek 余额耗尽）+ PATH 修复（forge bin 加到 PATH，解决 subprocess 调 `python` 失败导致 speedup=0.0）。
+- `compare_report.py`：主驱动，subprocess 跑 AKG + v5（main.py --rounds 2 --breadth 1），`bench_baseline` 测统一 PyTorch baseline，断点续跑。
+- 12 题（8 能生成 + 4 难题 28/30/37/99）。产物 `output/compare/report.md`。
+
+### 结果
+- **成功率**：AKG 11/12，v5 **8/12**（v5 不及 AKG）——难题组 0/4 生成出 Triton
+- **加速比**（能生成组 8 题）：v5 明显提升 4 题（14/45/55/76）、持平 2 题、略输 2 题
+  - 14 题 33×（search 发现 GEMM+Sum→matvec 等价融合，计算量减 8000×，"算得更少"非"算得更快"）
+- **v5_passed 判定 bug**（已修）：原 `latency>0` 误判退化为 reference 的题为 passed；改为检查 champion code 含 `@triton.jit`
+
+### 关键发现：level2 用 v3 是接口妥协
+v5 level2 generator 用 **v3**（非 AKG 前端），因 AKG 前端与 level2 `.pt` 权重接口不兼容：
+- AKG 前端产出 `ModelNew(manual_seed0)`，v5 用 `.pt` frozen 权重（seed42）+ `run_isolated_validation` → 权重不一致 → 验证失败
+- → `main.py:235/475` 强制 level2 `gen_mode=v3`
+- v3 在 GroupNorm/Softmax 上生成弱 → 难题组退化 reference
+- `akg_compare_test` 证明 AKG 前端**能**生成 level2 正确 Triton（给 AKG Model class，AKG 用 seed0 自对齐 Model↔ModelNew，绕过 .pt）
+
+### 下一步：shim（让 v5 level2 用 AKG 前端）
+做 shim 把 AKG `ModelNew(seed0)` 适配到 v5 `.pt` 权重 + `def run`，使 v5 level2 能用 AKG 前端（起点 = AKG 生成结果），重跑难题组验证追平。风险：LLM 生成的 ModelNew 层名可能和 Model 不一致 → `load_state_dict(.pt)` key 不匹配。
