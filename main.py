@@ -231,7 +231,10 @@ async def run_search_episode(
             # .pt 权重（按参数顺序+形状 copy 绕过层名不匹配）+ def run，使起点 = AKG 生成结果。
             # 自测 30 题 GroupNorm：v3 退化 reference(1.0×) → akg+shim 1.47× 验证通过。
             gen_config = dict(config)
-            gen_config["gen_mode"] = "akg"
+            # level1 (functional 或 Model 式) → v3：akg verifier 要 import Model + 全张量验证，
+            # level1 无 .pt 权重供 shim 适配且张量可能大→OOM。level2+ Compose 失败回退 reference
+            # (含 nn.Module + .pt 权重) → akg+shim（06-26 shim）。恢复 06-18 的 L1 v3 / L2+ akg 路由。
+            gen_config["gen_mode"] = "v3" if "level1" in config.get("problem", "") else "akg"
             plan = "Generate a correct, high-performance Triton kernel for this computation"
             gen_result = await _gen(problem, candidates[0]["code"], plan, gen_config)
             if gen_result and gen_result.get("code"):
