@@ -1,7 +1,7 @@
 # Search 阶段改进 Ideas
 
 > 来源：前沿 beam search 算法创新调研（2026-06-25），结合 accelopt-triton v5 Search 架构。
-> 记录方向 0/2/3/4：方向 0（按优化方向组织 beam 前沿，是方向 1 多样性惩罚的语义版）、NCU-as-PRM、自适应 breadth、演化替代 beam。方向 5（MCTS）未纳入。
+> 记录方向 0/2/3：方向 0（按优化方向组织 beam 前沿，是方向 1 多样性惩罚的语义版）、NCU-as-PRM、自适应 breadth。演化（原方向 4）已排除：改动大 + kernel crossover 难定义，暂不信任。方向 5（MCTS）未纳入。
 >
 > **现状基线**：v5 = `unified_editor`（agents.py:854）+ breadth 并行采样 + 串行验证 + champion 兜底。
 > 本质是 **beam search（width=`topk_candidates`=2，`iters` 轮多步展开）+ 增量编辑 + NCU 事后反馈**。
@@ -84,40 +84,6 @@ Snell et al. 2024《Scaling LLM Test-Time Compute Optimally》的核心结论：
 
 ---
 
-## 方向 4：演化替代 beam（AlphaEvolve 思路，最大改动）
-
-### 动机
-
-kernel 优化是**多模态**的——14 题的 GEMM+Sum→matvec 融合（33×）、tile 调优、精度选择、内存布局是完全不同的优化路径。beam 容易陷局部（所有 beam 顺着同一瓶颈方向走）。演化（population + mutate + select）更擅全局。且 AccelOpt 原版有经验记忆、AKG 有演化优化，跟项目基因契合。AlphaEvolve/FunSearch 已验证 LLM + 演化在程序搜索上可行。
-
-### 核心思路
-
-把 Search 建模成演化：
-
-- **population** = 一组 kernel（候选解）
-- **mutate** = `unified_editor` 产 patch（增量编辑作为变异算子，已有）
-- **select** = `_verify_code` + latency + NCU 适应度（已有）
-- **crossover** = 可选，交换两个 kernel 的优化片段（如一个的 tile 配置 + 另一个的融合策略）——kernel crossover 难，可先只 mutate
-- **跨代记忆** = `lessons.json` / `by_op_type` 全局库（已有，天然对应演化的"精英存档"）
-
-### 具体设计
-
-- 替换 `select_candidates` 的"top-k beam"为"population 下一代的父代选择"（锦标赛/轮盘赌 + 精英保留）
-- 每代：从 population 选父代 → `unified_editor` mutate → 验证 → 适应度排序 → 精英 + 多样性保留进下一代
-- 与 `episode_store` 结合：每 episode = 一代演化，`champion` = 精英，`lessons` = 跨代记忆，`distill_lessons_from_episode`（episode_store.py:283）= 精英存档蒸馏
-- **多样性保持**（关键，否则退化成多起点 beam）：用 kernel 的"优化类型签名"（改了 tile/融合/精度/布局哪一类）做小生境（niching），或 NSGA-II 式多目标（latency + 多样性）选择
-
-### 收益 / 风险
-
-- **收益**：多模态优化空间的全局搜索，对"多种完全不同优化策略都有效"的题（如 14 题）更可能发现非平凡融合。beam 单路径倾向局部，演化更可能跳出。
-- **风险**：三个方向里**改动最大**。种群规模 × 编译验证成本 = token + GPU 时间翻倍，需 reps 自适应 + 子进程隔离 + 早停扛。crossover 在 kernel 上难定义（代码不是基因），可能退化成纯 mutate（= 多起点 beam，优势减弱）。演化收敛慢，对单题预算紧的 KernelBench 可能不如 beam 直接。
-
-### 与现有架构关系
-
-v5 的 `unified_editor`（mutate 算子）+ `_verify_code`（适应度）+ `episode_store`（精英存档）+ `by_op_type`（跨题记忆）都可直接复用，主要换 `select_candidates` 的选择策略 + 加 population 管理 + 多样性保持。是三个方向里架构最契合、但改动最大的。需先解决 kernel crossover 难题（或证明纯 mutate 演化仍有优势）。
-
----
-
 ## 方向 0：按算子优化方向组织 beam 前沿（多样性原则，统领方向 1/3）
 
 ### 动机
@@ -145,6 +111,7 @@ v5 的 beam 前沿（`select_candidates` topk=2）按 latency 截断，分支多
   - elementwise：② 不适用（无 TC）、① 弱 → 主要 ③④⑤ → width ~3
   - softmax：①③④⑤（online softmax 属 ⑤）→ width ~4
   - memory-bound 跳过 ②，compute-bound 跳过 ③ → 瓶颈驱动剪枝
+- **分类实现：LLM 语义判断（非 op_type 正则匹配）**：方向选择由 LLM 判断——prompt 给 ①-⑤ 定义 + 适用性指南（含矩阵乘→②适用、归约/softmax→⑤可能、memory-bound→去②等）+ 算子 reference + NCU 瓶颈，LLM 输出适用方向 + 理由。**不做测试集字母匹配**（如 `if 'matmul' in op_type`），保证对新测试集/新命名的鲁棒性——LLM 理解算子语义（如"GEMM+Sum 可 ⑤ 融合成 matvec"），比正则匹配 op_type 通用。patch diff → 方向 的去重同样由 LLM 判（或规则辅助）。验证：①-⑤ 已确认覆盖 KernelBench 全量 201 题（0 无法归类），且 ② 精度只 76%（含矩阵乘题）天然提供 width 剪枝信号。
 - **每分支锚定一个主方向**：`unified_editor` 采样时 prompt 指定"本次 patch 往 ④ 融合方向改"，替代温度 0.7 盲目采样 → **语义多样性**，比 KL 散度惩罚可解释。
 - **价值倾斜**：⑤ 等价变换收益最高但最稀有 → 多给采样 budget；① tile 收益中等且 autotune 更可靠 → 移出 beam 交给 `triton.autotune`，beam 专注 ②③④⑤。
 - **预算约束**：`width = min(适用方向数, 算力预算上限)`，受 `search_time_budget` 约束。
@@ -173,6 +140,5 @@ v5 的 beam 前沿（`select_candidates` topk=2）按 latency 截断，分支多
 | 1 | **方向 0**（按优化方向组织前沿） | 中低 | 治 v5 breadth 同质 + 给 beam width 语义依据，是方向 3 的前提；加方向分类 + 定向采样即可 |
 | 2 | **方向 3**（自适应 breadth） | 低 | 配合 0 做预算分配，跟 fail_threshold/早停同族，落地 test-time compute |
 | 3 | **方向 2**（NCU-as-PRM） | 中 | 让 beam 剪枝从纯 latency 升级到 latency + NCU 瓶颈缓解，复用现有 NCU 信号 |
-| 4 | **方向 4**（演化） | 高 | 最大收益最大改动，适合在 0/2/3 验证搜索价值后作为范式升级；需先解 kernel crossover |
 
-建议路径：先 0（治同质 + beam 语义化）→ 配 3（预算按方向/难度分配）→ 再 2（NCU 引导剪枝）→ 若搜索价值确认，再 4（范式升级到演化）。所有方向都复用 v5 的 unified_editor + _verify_code + episode_store，增量演进而非推倒重来。
+建议路径：先 0（治同质 + beam 语义化）→ 配 3（预算按方向/难度分配）→ 再 2（NCU 引导剪枝）。所有方向都复用 v5 的 unified_editor + _verify_code + episode_store，增量演进而非推倒重来。

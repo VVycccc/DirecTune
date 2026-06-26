@@ -24,8 +24,8 @@ import yaml
 from pathlib import Path
 
 from triton_backend import Problem, ProfileResult, _normalize_shape, profile as triton_profile, load_problem, adaptive_rel_tol, TOKEN_USAGE
-from search import select_candidates, update_experiences
-from agents import planner, executor, summarizer, unified_editor, _get_profiler
+from search import select_candidates, select_candidates_by_direction, update_experiences
+from agents import planner, executor, summarizer, unified_editor, determine_applicable_directions, _get_profiler
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +250,19 @@ async def run_search_episode(
     search_mode = config.get("search_mode", "unified")  # 【兼容】unified (v5) | classic
     print(f"\n[search_mode={search_mode}]")
 
+    # 方向 0：按优化方向组织 beam 前沿（opt-in）。每 episode 1 次 LLM 分类，判定算子适用
+    # ①-⑤ 哪些方向 + 每方向一句采样指令。仅 unified 模式生效——classic 不调 unified_editor，
+    # 方向无落脚点，方向开关对 classic 为 no-op（见 plan 验证 5）。
+    applicable_directions = None
+    if search_mode == "unified" and config.get("direction_organized_frontier"):
+        applicable_directions = await determine_applicable_directions(
+            problem, config,
+            candidates[0].get("latency_ms"),
+            candidates[0].get("hw_metrics"),
+        )
+        print(f"[directions] {len(applicable_directions)} applicable: "
+              f"{[d['name'] for d in applicable_directions]}")
+
     for iteration in range(config["iters"]):
         # C: 超时间预算早停，保留已产出 champion，避免 shell timeout (rc=124)
         if time_budget and _time.time() - search_start > time_budget:
@@ -262,6 +275,7 @@ async def run_search_episode(
             results = await unified_editor(
                 candidates, experiences, problem, config,
                 persistent_lessons=persistent_lessons,
+                applicable_directions=applicable_directions,
             )
             print(f"  UnifiedEditor: {len(results)} edits attempted")
             # 【移除】no per-iteration summarizer LLM — experiences come from
@@ -307,7 +321,14 @@ async def run_search_episode(
         )
 
         # 5. Select candidates for next iteration
-        new_candidates = select_candidates(results, k=config.get("topk_candidates", 2))
+        if applicable_directions:
+            # 方向 0：每方向留最快 patch，按分类器优先级截断到 direction_max_width，
+            # free_explore 豁免截断。不按 latency 截断——早期 latency 是差的假设价值代理，
+            # 会误杀需多轮才能解锁的高收益方向（如 ⑤ algo-equiv）。
+            new_candidates = select_candidates_by_direction(
+                results, direction_max_width=config.get("direction_max_width", 3))
+        else:
+            new_candidates = select_candidates(results, k=config.get("topk_candidates", 2))
 
         # Fallback: keep previous candidates if nothing new compiles
         if new_candidates:

@@ -701,6 +701,7 @@ def _build_unified_system(
 
 def _build_unified_user(
     kernel_code: str, problem_str: str, profile_str: str, config: dict,
+    direction_directive: str = "",
 ) -> str:
     path = Path(config["prompt_dir"]) / "unified_editor_user.txt"
     template = _read(str(path))
@@ -709,6 +710,7 @@ def _build_unified_user(
         definition_str=problem_str,
         kernel_code=kernel_code,
         profile=profile_str,
+        direction_directive=direction_directive,
     )
 
 
@@ -732,7 +734,7 @@ def _parse_unified_response(resp: str | None) -> tuple[list, str]:
 
 
 def _build_unified_result(
-    baseline_code: str, plan_id: str, ci: int, code: str, pr: ProfileResult,
+    baseline_code: str, plan_id: str, branch_id: str, code: str, pr: ProfileResult,
     change_desc: str, edit_mode: str, match_levels: dict,
     baseline_latency_map: dict, config: dict, problem: Problem,
 ) -> dict:
@@ -740,7 +742,7 @@ def _build_unified_result(
     entry: dict = {
         "baseline_code": baseline_code,
         "plan_id": plan_id,
-        "branch_id": str(ci),
+        "branch_id": branch_id,
         "sample_id": "0",
         "code": code,
         "compiled": pr.compiled,
@@ -772,14 +774,22 @@ async def _unified_edit_one(
     ci: int, ri: int, resp: str | None, baseline_code: str,
     problem: Problem, config: dict, client: AsyncOpenAI, model: str,
     baseline_latency_map: dict, problem_str: str, full_rewrite_system: str,
+    branch_id: str | None = None,
 ) -> dict:
     """Process one sampled patch: try incremental, fall back to full rewrite.
 
     `resp` is the already-sampled incremental LLM response. `full_rewrite_system`
     is the executor system prompt (with dynamic skill prepended) reused across
-    full-rewrite retries.
+    full-rewrite retries. `branch_id` carries the optimization-direction label
+    in direction-organized mode (e.g. ``dir_5_algo``); when None it falls back
+    to ``str(ci)`` (the legacy parent-index label).
     """
     plan_id = f"ue_{ci}_{ri}"
+    bid = branch_id if branch_id is not None else str(ci)
+    # In direction mode bid is a direction label (e.g. "dir_5_algo_equiv");
+    # in legacy mode it equals str(ci) and duplicates the ue_{ci}_ prefix, so
+    # only tag the log when it carries new info.
+    tag = f" [{bid}]" if bid != str(ci) else ""
     timeout = config.get("timeout_seconds", 300)
     max_full = config.get("unified_fail_threshold", 3)
     change_desc = ""
@@ -797,9 +807,9 @@ async def _unified_edit_one(
             last_code = new_code
             pr, err = _verify_code(new_code, problem, timeout)
             if pr is not None:
-                print(f"  [unified] ue_{ci}_{ri} ✓ incremental (match={match_levels})")
+                print(f"  [unified] ue_{ci}_{ri}{tag} ✓ incremental (match={match_levels})")
                 return _build_unified_result(
-                    baseline_code, plan_id, ci, new_code, pr, change_desc,
+                    baseline_code, plan_id, bid, new_code, pr, change_desc,
                     "incremental", match_levels, baseline_latency_map, config, problem,
                 )
             last_error = err or "verification failed"
@@ -836,19 +846,99 @@ async def _unified_edit_one(
         last_code = new_code
         pr, err = _verify_code(new_code, problem, timeout)
         if pr is not None:
-            print(f"  [unified] ue_{ci}_{ri} ✓ full_rewrite (after {full + 1} attempt(s))")
+            print(f"  [unified] ue_{ci}_{ri}{tag} ✓ full_rewrite (after {full + 1} attempt(s))")
             return _build_unified_result(
-                baseline_code, plan_id, ci, new_code, pr, change_desc,
+                baseline_code, plan_id, bid, new_code, pr, change_desc,
                 "full_rewrite", {}, baseline_latency_map, config, problem,
             )
         last_error = err or "verification failed"
 
-    print(f"  [unified] ue_{ci}_{ri} ✗ failed: {last_error[:120] if last_error else 'unknown'}")
+    print(f"  [unified] ue_{ci}_{ri}{tag} ✗ failed: {last_error[:120] if last_error else 'unknown'}")
     return {
-        "baseline_code": baseline_code, "plan_id": plan_id, "branch_id": str(ci),
+        "baseline_code": baseline_code, "plan_id": plan_id, "branch_id": bid,
         "sample_id": "0", "error": f"All {max_full} full-rewrite retries exhausted: {last_error}",
         "change_description": change_desc, "edit_mode": "full_rewrite", "match_levels": match_levels,
     }
+
+
+# Default direction set (priority order: highest payoff first) used when the
+# classifier LLM call fails or returns nothing parseable. ②'s directive
+# includes a matmul guard so it no-ops on non-dot ops.
+_DEFAULT_DIRECTIONS: list[dict] = [
+    {"id": 5, "name": "algo_equiv", "directive": "本次聚焦算法等价变换：寻找可预计算/降维的冗余计算（如 GEMM+Sum→matvec 预计算权重和、softmax→online softmax、重复子表达式预计算）。若无可变换结构则跳过。"},
+    {"id": 2, "name": "precision_tc", "directive": "本次聚焦精度 & Tensor Core：tl.dot 用 allow_tf32=True、考虑 fp16/bf16 输入、tile≥32。仅当算子含 matmul/dot 时应用，否则空改。"},
+    {"id": 3, "name": "mem_layout", "directive": "本次聚焦访存 & 布局：合并全局访问、shared memory tiling、消除 bank conflict、加 num_stages 软件流水线隐藏延迟。"},
+    {"id": 4, "name": "fusion", "directive": "本次聚焦算子融合：合并相邻 op（减中间写回显存）。若为单 op kernel 无可合并项则跳过。"},
+    {"id": 1, "name": "tile_config", "directive": "本次聚焦 tiling/并行配置：调整 BLOCK_M/N/K、num_warps、num_stages、GROUP_M。优先级最低，autotune 常更可靠。"},
+]
+
+
+async def determine_applicable_directions(
+    problem: Problem, config: dict,
+    latency: float | None, hw_metrics: dict | None,
+) -> list[dict]:
+    """Classify which of the 5 optimization directions (①-⑤) apply to this
+    operator. Returns ``[{id, name, directive, reason}]`` for applicable
+    directions, ordered by expected payoff (highest first).
+
+    One LLM call (temp ``direction_classifier_temp``). Computed **once per
+    episode** — operator semantics are stable across iterations, and the
+    per-iteration bottleneck is already fed to ``unified_editor`` via
+    ``_format_hw_profile`` independently. The NCU bottleneck (when available)
+    only adjusts priority ordering, not applicability, so this works under the
+    ``noop`` profiler too (judges from op_type + reference alone).
+
+    Self-contained: builds its own client from ``model_backend`` (same pattern
+    as ``unified_editor``). Falls back to ``_DEFAULT_DIRECTIONS`` (all 5) on
+    LLM/parse failure.
+    """
+    model_cfg = config.get("model_backend", config["model"])
+    client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
+
+    prompt_dir = Path(config["prompt_dir"])
+    template = _read(str(prompt_dir / "direction_classifier_system.txt"))
+    system = _render(
+        template,
+        op_type_str=_derive_op_type(problem, config) or "(未提供)",
+        op_reference=_format_problem(problem),
+        skill_context=_load_skill_context_dynamic(config, problem),
+        bottleneck_summary=_format_hw_profile(latency, hw_metrics),
+    )
+
+    temp = config.get("direction_classifier_temp", 0.3)
+    user = "请根据上述算子与 profile，判定适用的优化方向并按指定 JSON 格式输出。"
+    resp = await _chat(client, model_cfg["model"], system, user, temperature=temp)
+    if not resp:
+        print("  [directions] classifier LLM call failed — using default 5 directions")
+        return [dict(d) for d in _DEFAULT_DIRECTIONS]
+
+    try:
+        m = re.search(r"\{.*\}", resp, re.DOTALL)
+        if not m:
+            raise ValueError("no JSON object in response")
+        raw = json.loads(m.group(0)).get("directions", [])
+    except Exception as e:
+        print(f"  [directions] classifier parse failed ({e!r}) — using default 5 directions")
+        return [dict(d) for d in _DEFAULT_DIRECTIONS]
+
+    valid_names = {d["name"] for d in _DEFAULT_DIRECTIONS}
+    out: list[dict] = []
+    for d in raw:
+        if not isinstance(d, dict) or not d.get("applicable", True):
+            continue
+        name = str(d.get("name", "")).strip()
+        if name not in valid_names:
+            continue
+        directive = str(d.get("directive", "")).strip()
+        if not directive:  # fall back to this direction's default directive
+            directive = next(x["directive"] for x in _DEFAULT_DIRECTIONS if x["name"] == name)
+        out.append({"id": d.get("id"), "name": name, "directive": directive,
+                    "reason": str(d.get("reason", ""))})
+
+    if not out:
+        print("  [directions] classifier returned no applicable directions — using default 5")
+        return [dict(d) for d in _DEFAULT_DIRECTIONS]
+    return out
 
 
 async def unified_editor(
@@ -857,6 +947,7 @@ async def unified_editor(
     problem: Problem,
     config: dict,
     persistent_lessons: list[dict] | None = None,
+    applicable_directions: list[dict] | None = None,
 ) -> list[dict]:
     """Unified editing agent (v5): merges planner + executor.
 
@@ -869,6 +960,14 @@ async def unified_editor(
     injected into the system prompt (the former appended, the latter via the
     {past_experiences_section} placeholder) — same separation as the classic
     planner.
+
+    Direction-organized frontier (方向 0, opt-in): when ``applicable_directions``
+    is provided and ``config.direction_organized_frontier`` is true, sampling
+    switches from ``breadth`` identical temperature-sampled patches to one
+    patch per applicable direction (each steered by a direction-specific
+    directive) plus an optional free-exploration branch. The direction label
+    rides on ``branch_id`` so ``select_candidates_by_direction`` can keep one
+    patch per direction.
     """
     model_cfg = config.get("model_backend", config["model"])
     client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
@@ -891,6 +990,8 @@ async def unified_editor(
     problem_str = _format_problem(problem)
     breadth = config.get("breadth", 4)
     temperature = config.get("unified_temperature", 0.7)
+    direction_mode = bool(config.get("direction_organized_frontier")) and bool(applicable_directions)
+    free_explore = direction_mode and config.get("direction_free_explore", True)
 
     baseline_latency_map = {}
     for c in candidates:
@@ -903,19 +1004,44 @@ async def unified_editor(
         latency = candidate.get("latency_ms")
         hw_metrics = candidate.get("hw_metrics")
         profile_str = _format_hw_profile(latency, hw_metrics)
-        user = _build_unified_user(baseline_code, problem_str, profile_str, config)
 
-        # Phase 1: parallel sampling of `breadth` incremental patches.
-        print(f"  [unified] candidate {ci}: sampling {breadth} incremental patches (temp={temperature})")
-        responses = await _gather_llm(
-            client, model_cfg["model"], system, user, n=breadth, temperature=temperature,
-        )
+        # Phase 1: parallel sampling. Direction mode samples one patch per
+        # applicable direction (+ optional free_explore); legacy mode samples
+        # `breadth` identical temperature-sampled patches.
+        if direction_mode:
+            users: list[str] = []
+            labels: list[str] = []
+            for d in applicable_directions:
+                users.append(_build_unified_user(
+                    baseline_code, problem_str, profile_str, config,
+                    direction_directive=d["directive"]))
+                labels.append(f"dir_{d['id']}_{d['name']}")
+            if free_explore:
+                users.append(_build_unified_user(
+                    baseline_code, problem_str, profile_str, config,
+                    direction_directive=""))
+                labels.append("free_explore")
+            print(f"  [unified] candidate {ci}: directional sampling {len(users)} patches "
+                  f"({len(applicable_directions)} dirs, free_explore={'on' if free_explore else 'off'}) (temp={temperature})")
+            raw = await asyncio.gather(*[
+                _chat(client, model_cfg["model"], system, u, temperature) for u in users
+            ])
+            pairs: list[tuple] = [(r, lab) for r, lab in zip(raw, labels) if r is not None]
+        else:
+            user = _build_unified_user(baseline_code, problem_str, profile_str, config)
+            print(f"  [unified] candidate {ci}: sampling {breadth} incremental patches (temp={temperature})")
+            responses = await _gather_llm(
+                client, model_cfg["model"], system, user, n=breadth, temperature=temperature,
+            )
+            pairs = [(r, None) for r in responses]
 
         # Phase 2: verify + fallback (sequential — GPU/CUDA ops are not concurrency-safe).
-        for ri, resp in enumerate(responses):
+        # branch_id=None (legacy) → _unified_edit_one falls back to str(ci).
+        for ri, (resp, label) in enumerate(pairs):
             result = await _unified_edit_one(
                 ci, ri, resp, baseline_code, problem, config, client, model_cfg["model"],
                 baseline_latency_map, problem_str, full_rewrite_system,
+                branch_id=label,
             )
             results.append(result)
 

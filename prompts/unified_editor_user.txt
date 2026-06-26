@@ -9,6 +9,9 @@
 # 性能 Profile
 {profile}
 
+# 本次优化方向
+{direction_directive}
+
 # 任务
 1. 结合 profile 的硬件指标与上方算子优化知识，定位最值得优化的瓶颈。
 2. 给出精确的 search/replace 修改指令来改善该瓶颈。

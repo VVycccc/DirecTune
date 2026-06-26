@@ -150,6 +150,22 @@ main.py
 - 移除每轮 summarizer：`_build_experiences_from_results()` 从 change_description 产 experience，记忆层靠 episode 边界蒸馏（optimize_loop 零改动）
 - `search_mode: classic` 保留 v4 三角色路径供消融
 
+#### 方向 0：按优化方向组织 beam 前沿（opt-in，`direction_organized_frontier`）
+
+治 v5 breadth 同质 + 给 beam width 语义依据。默认关，开启后仅 unified 模式生效（classic no-op）。三件事，全 gated on `direction_organized_frontier`：
+
+1. **方向分类器**（`agents.py:determine_applicable_directions`，每 episode 1 次 LLM）：按**算子语义**判定 ① Tile/② precision-TC/③ mem-layout/④ fusion/⑤ algo-equiv 哪些适用 + 每方向一句采样指令，按预期收益排序。NCU 瓶颈仅调优先级不作适用性闸门 → noop profiler 下也能判。fallback=全 5 方向（② 含 matmul guard）。prompt=`prompts/direction_classifier_system.txt`。
+2. **定向采样**（`unified_editor` 加 `applicable_directions` param）：方向模式每 candidate 采「每适用方向 1 patch + 1 free_explore 兜底」，`branch_id` 带方向标签（`dir_5_algo_equiv`），`asyncio.gather` 并行采（非同质 `_gather_llm`）；legacy 模式原样 `_gather_llm(n=breadth)`。
+3. **按方向选前沿**（`search.py:select_candidates_by_direction`，不改共享 `select_candidates`）：每方向留最快 patch，按**分类器优先级**（非 latency）截断到 `direction_max_width`，free_explore 豁免。返回 shape 与 `select_candidates` 一致 → main.py 下游零改动。
+
+**main.py 集成**：`run_search_episode` iter 循环前算一次方向（仅 unified+开关开），传入 `unified_editor`，选择分支 `if applicable_directions:` 切 `select_candidates_by_direction`。`applicable_directions` 仅非 None（即 enabled）时走方向选择，否则原 `select_candidates` —— classic/默认零回归。
+
+**关键决策**：不按 latency 截断方向（早期 latency 是差的假设价值代理，会误杀需多轮解锁的 ⑤）；每 episode 算一次（算子语义稳定，per-iter 瓶颈已由 `_format_hw_profile` 独立喂 unified_editor）。
+
+**验证**（2026-06-26）：14_Gemm_Divide_Sum_Scaling e2e，分类器判 ⑤ algo_equiv 适用且排第一，iter 1 系统性搜到 GEMM+Sum→matvec（champion=`fused_matvec_kernel`，0.1259ms，35.80× vs generator 初始 4.5ms，纯 Triton），比对拍时 breadth 撞上的 33.71× 还快。详见 work-log 2026-06-26。
+
+**已知限制**（MVP）：经验记忆/plateau 检测方向盲（方向模式 `breadth` override 空转）；mid-iteration 超时靠 `search_time_budget` 兜底；方向截断不轮转靠 free_explore 兜底。
+
 #### 增量编辑执行流程（`agents.py:854 unified_editor` → `:771 _unified_edit_one`）
 
 输入 `candidates` 均为已验证正确的 baseline 内核。准备两套 prompt：增量用 `system`（triton_api_ref + skill_context + lessons + 硬件指标解读，`_build_unified_system:682`），回退用 `full_rewrite_system`（skill + executor_system.txt，`:886`）。
@@ -240,6 +256,12 @@ episodic:
   plateau_marginal_speedup: 1.01
   plateau_high_failure_rate: 0.7
   max_lessons: 50               # 最大持久化经验数
+
+# 方向 0：按优化方向组织 beam 前沿（opt-in，仅 unified 模式生效）
+direction_organized_frontier: false   # true 启用 LLM 方向分类 + 定向采样
+direction_max_width: 3                # 前沿 carry-forward 上限（按分类器优先级截断）
+direction_free_explore: true          # 1 个无约束兜底分支，豁免截断
+direction_classifier_temp: 0.3        # 方向分类器 LLM 采样温度
 ```
 
 批量实验：复制 config.yaml 改参数，循环 `python main.py --config configs/xxx.yaml`。
