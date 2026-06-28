@@ -1,4 +1,4 @@
-"""Convert KernelBench Level 2/3 to accelopt-triton format.
+"""Convert KernelBench Level 2/3 to DirecTune format.
 
 Extracts Model weights at conversion time, saves to .pt file, and generates
 an EXPANDED reference that shows the computation with named weight tensors.

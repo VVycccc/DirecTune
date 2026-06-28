@@ -1,4 +1,4 @@
-# Copyright 2026 accelopt-triton contributors
+# Copyright 2026 DirecTune contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # ...

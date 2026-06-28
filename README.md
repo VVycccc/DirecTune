@@ -1,4 +1,4 @@
-# accelopt-triton
+# DirecTune
 
 从 PyTorch 参考实现自动生成并优化 Triton GPU 内核的三阶段流水线：**Fuser → Generator → Search**。
 
@@ -49,13 +49,13 @@ v5 重构为单 agent `unified_editor`：一次推理内分析瓶颈 + 产增量
 | Generator | 全量 vendor AKG 生成前端（Coder / Conductor / Verifier / Skill 系统），直接 import |
 | Search | 只复用两样：① skill 知识 + 检索（直接 import AKG）② 增量编辑算法（从 AKG `diff_utils.py` 移植，已脱离 AKG）；prompt + NCU 反馈 + 经验环自己写 |
 
-Search 之所以不能全搬 AKG：要对接 accelopt 自己的 NCU 硬件反馈、episode 跨轮经验、RTX 3090 目标硬件——这些 AKG 没有。
+Search 之所以不能全搬 AKG：要对接 DirecTune 自己的 NCU 硬件反馈、episode 跨轮经验、RTX 3090 目标硬件——这些 AKG 没有。
 
 ## 快速开始
 
 ```bash
 conda activate forge
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 
 # Level 1 单题优化
 python main.py --config config.yaml \

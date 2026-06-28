@@ -1,6 +1,6 @@
 #!/bin/bash
 # 验证 3 个 fix：19_relu(_compare_outputs 分块) + 33/34/36 norm(cwd 路径fix + 34/36 新.pt)。
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 PY=/home/wangyichen/miniconda3/envs/forge/bin/python3
 export CUDA_VISIBLE_DEVICES=0
 

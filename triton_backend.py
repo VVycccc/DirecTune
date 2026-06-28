@@ -263,7 +263,7 @@ def _load_source(source: str, entry_point: str = "run") -> tuple[Callable | None
 
     # Write to temp file (Triton requires file-based source)
     tmpdir = tempfile.gettempdir()
-    module_name = f"_accelopt_{uuid.uuid4().hex[:8]}"
+    module_name = f"_DirecTune_{uuid.uuid4().hex[:8]}"
     filepath = os.path.join(tmpdir, f"{module_name}.py")
     with open(filepath, "w") as f:
         f.write(source)
@@ -509,7 +509,7 @@ def run_isolated_validation(
     the runner config so the reference function receives it as a ``weights=``
     keyword argument.
     """
-    with tempfile.TemporaryDirectory(prefix="accelopt_validate_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="DirecTune_validate_") as tmpdir:
         tmp = Path(tmpdir)
         kernel_path = tmp / "kernel.py"
         reference_path = tmp / "reference.py"

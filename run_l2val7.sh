@@ -1,6 +1,6 @@
 #!/bin/bash
 # GLM-5.2 + 自适应容差 重跑 deepseek 时代 v3 生成失败的 3 道
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 export CUDA_VISIBLE_DEVICES=0
 source /home/wangyichen/miniconda3/etc/profile.d/conda.sh
 conda activate forge

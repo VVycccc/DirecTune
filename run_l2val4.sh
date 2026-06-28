@@ -1,6 +1,6 @@
 #!/bin/bash
 # A+B+C 修复后验证：1 道 level1 + 5 道 level2（含 55 类似 56 的慢 kernel 形状测防超时）
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 export CUDA_VISIBLE_DEVICES=0
 source /home/wangyichen/miniconda3/etc/profile.d/conda.sh
 conda activate forge

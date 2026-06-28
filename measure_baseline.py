@@ -4,8 +4,8 @@ from pathlib import Path
 import torch
 
 PROBLEMS = ["76_Gemm_Add_ReLU", "12_Gemm_Multiply_LeakyReLU", "9_Matmul_Subtract_Multiply_ReLU"]
-BASE = Path("/home/wangyichen/accelopt-triton/problems/kb_level2")
-OUT = Path("/home/wangyichen/accelopt-triton/output/l2val")
+BASE = Path("/home/wangyichen/DirecTune/problems/kb_level2")
+OUT = Path("/home/wangyichen/DirecTune/output/l2val")
 
 def load_run(problem):
     spec = importlib.util.spec_from_file_location(f"mod_{problem}", BASE / f"{problem}_initial.py")

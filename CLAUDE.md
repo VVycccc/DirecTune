@@ -1,6 +1,6 @@
-# accelopt-triton
+# DirecTune
 
-统一单路径 GPU 内核生成与优化：baseline → 1× seed 生成 → AccelOpt search（Fuser 已退役）
+统一单路径 GPU 内核生成与优化：baseline → 1× seed 生成 → DirecTune search（Fuser 已退役）
 
 ## 版本演进
 
@@ -15,7 +15,7 @@
 
 ```bash
 conda activate forge
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 
 # 一次性优化（原有路径）
 python main.py --config config.yaml \
@@ -90,7 +90,7 @@ sudo -n ncu --csv --target-processes all \
 
 tileforge 的 `run_ncu.py` 提供了完整的 NCU 采集/解析/prompt 生成工具函数，可直接复用。
 
-### 当前 accelopt-triton 中的 NCU 闭环
+### 当前 DirecTune 中的 NCU 闭环
 
 - `executor()` 会对成功候选采集 `hw_metrics`，并把结果写回 candidate/result。
 - `main.py` 会在 baseline profiling 成功后，额外尝试做一次 baseline NCU 采集。
@@ -113,7 +113,7 @@ main.py（统一入口，单路径；Fuser 已退役）
  ├─ baseline profile def run（PyTorch reference）→ baseline_latency + hw_metrics
  ├─ 1× seed 生成（gen_mode 按路径：level1→v3 / level2+→akg+shim）
  │   ├─ generator.py: generate_kernel() 按 gen_mode 分发
- │   │   ├─ v3 → _generate_kernel_v2(enhanced=True)（accelopt 自己，Designer→Coder→Conductor→FixCodeGen）
+ │   │   ├─ v3 → _generate_kernel_v2(enhanced=True)（DirecTune 自己，Designer→Coder→Conductor→FixCodeGen）
  │   │   └─ akg → _generate_kernel_akg（vendored AKG LangGraph + shim 适配 .pt frozen 权重）
  │   │       └─ akg_frontend/  # Vendored AKG akg_agents 包 (350 py, 6.9M)
  │   └─ seed 失败 → 保留 reference，unified_editor full_rewrite 兜底（同 68/53 旧路径）
@@ -211,8 +211,8 @@ LLM 凭记忆写的 old_string 常与 baseline 有空白/缩进差异，4 级 fa
 | 组件 | 归属 | 耦合方式 |
 |------|------|---------|
 | skill 内容（13 个 SKILL.md）+ 检索机制（Catalog + 7 filter + render） | AKG | **直接 import** akg_frontend/，运行时依赖 |
-| 增量编辑工具（`fix_code_gen.py` CodeMatcher/DiffApplier） | AKG diff_utils.py **移植** | 已脱离 AKG 包，版权 accelopt |
-| unified_editor prompt + NCU 反馈 + lessons + op_type 适配 | accelopt 自己 | — |
+| 增量编辑工具（`fix_code_gen.py` CodeMatcher/DiffApplier） | AKG diff_utils.py **移植** | 已脱离 AKG 包，版权 DirecTune |
+| unified_editor prompt + NCU 反馈 + lessons + op_type 适配 | DirecTune 自己 | — |
 
 对比：Generator 阶段 Coder/Conductor/Verifier/FixCodeGen/Skill 全是 vendored AKG 直接 import；Search 只复用 skill + 增量编辑两样，prompt 和反馈环自己写（因要对接 NCU + episode 经验 + RTX 3090，AKG 没有）。去 AKG 依赖时 `fix_code_gen` 不用动，skill 检索需自重写 catalog。
 
@@ -245,7 +245,7 @@ LLM 凭记忆写的 old_string 常与 baseline 有空白/缩进差异，4 级 fa
 
 ```yaml
 model: {url, model, api_key}    # LLM 配置
-iters, breadth, num_samples     # AccelOpt 超参
+iters, breadth, num_samples     # DirecTune 超参
 gen_workers, gen_refinement_rounds  # Generator 超参
 problem, initial_solution       # 路径
 
@@ -271,7 +271,7 @@ direction_classifier_temp: 0.3        # 方向分类器 LLM 采样温度
 
 ### Generator v5（默认）：全量 AKG 前端移植
 
-v5 将 AKG 的完整 LangGraph 生成前端 vendor 到 accelopt-triton（`akg_frontend/akg_agents/`），移除对外部 AKG 仓库的依赖。
+v5 将 AKG 的完整 LangGraph 生成前端 vendor 到 DirecTune（`akg_frontend/akg_agents/`），移除对外部 AKG 仓库的依赖。
 
 | 组件 | 来源 | 功能 |
 |------|------|------|
@@ -298,8 +298,8 @@ Conductor → Coder / FixCodeGen / END
 **与旧 pipeline 的关键差异**：
 - **自包含**：不依赖外部 AKG 仓库的 sys.path hack
 - **完整 skill 系统**：13 个 triton-cuda SKILL.md + 分层选择器
-- **AKG 原生 Verifier**：使用 AKG 的模板渲染验证脚本，而非 accelopt 的 `run_isolated_validation`
-- **架构**：agent 代码全量 vendor，LLM 调用走 AKG 的 `create_llm_client()` 而非 accelopt 的 `_chat()`
+- **AKG 原生 Verifier**：使用 AKG 的模板渲染验证脚本，而非 DirecTune 的 `run_isolated_validation`
+- **架构**：agent 代码全量 vendor，LLM 调用走 AKG 的 `create_llm_client()` 而非 DirecTune 的 `_chat()`
 
 ### Generator 正确性
 - **反 PyTorch 检测** (`triton_backend.py:anti_pytorch_check`): 22 个正则扫描生成的代码，发现 `torch.relu/matmul/nn.Module` 等即拒绝
@@ -360,7 +360,7 @@ Conductor → Coder / FixCodeGen / END
 ## 已知限制
 
 1. **大权重 (2GB+)**: 受 24GB GPU 限制
-2. **Fuser dispatch 失败**: 子图 Generator 全部失败时，AccelOpt 回退到直接优化原始 reference
+2. **Fuser dispatch 失败**: 子图 Generator 全部失败时，DirecTune 回退到直接优化原始 reference
 3. **Gen workers > 1**: 串行化 GPU 访问，实际并发度受限于 asyncio Lock
 4. **Conv 生成**: LLM 写不出正确的 Triton conv（索引计算复杂），详见「Conv 生成」节。Level 2 conv 融合题受限于权重传递链路，已验证可走通但生成质量取决于模型能力。
 
@@ -418,7 +418,7 @@ LLM 总是把索引关系搞错，生成的代码要么越界崩溃，要么数�
 ### 为什么 KernelAgent 能跑？
 KernelAgent 并非有特殊 conv 处理——同样是 LLM 纯生成。差异在于：
 
-| 维度 | KernelAgent | accelopt-triton |
+| 维度 | KernelAgent | DirecTune |
 |------|-------------|-----------------|
 | 模型 | **GPT-5 / Claude Sonnet 4** | deepseek-v4-pro |
 | 并行 worker | **4 个**竞速 | 1 个 |

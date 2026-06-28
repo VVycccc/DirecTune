@@ -1,4 +1,4 @@
-"""Batch runner for accelopt-triton.
+"""Batch runner for DirecTune.
 
 Usage:
     python scripts/batch_run.py --csv problems/kb_level1/_batch.csv --first 10 --iters 3

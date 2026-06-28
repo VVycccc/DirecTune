@@ -1,6 +1,6 @@
 #!/bin/bash
 # v5 验证：3 道 level2 Gemm/Matmul 融合题，串行子进程隔离
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 export CUDA_VISIBLE_DEVICES=0
 source /home/wangyichen/miniconda3/etc/profile.d/conda.sh
 conda activate forge

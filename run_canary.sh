@@ -2,7 +2,7 @@
 # 5 类算子 canary 探路：每类一个，direction-ON，观察能否过生成+验证（champion 是否 Triton）。
 # 47_sum(reduction 8.6GB) / 89_cumsum(scan 4.3GB) / 19_relu(activation 6.4GB)
 # 33_batchnorm(norm 4.3GB 已知难类) / 09_tall_skinny(matmul 8.4MB 安全)
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 PY=/home/wangyichen/miniconda3/envs/forge/bin/python3
 export CUDA_VISIBLE_DEVICES=0
 

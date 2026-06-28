@@ -3,7 +3,7 @@
 # 13 Model式 level1（验证 2× 生成修复 → 1× v3 + 完成 + champion Triton）
 # 14 level2（验证去 Fuser 后 akg+shim seed 不回归 + search 仍发现 ⑤）
 # 01 函数式 level1（回归，仍 1× v3 + champion Triton）
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 PY=/home/wangyichen/miniconda3/envs/forge/bin/python3
 export CUDA_VISIBLE_DEVICES=0
 

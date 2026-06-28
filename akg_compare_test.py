@@ -17,7 +17,7 @@ import os
 import argparse
 from pathlib import Path
 
-ROOT = Path("/home/wangyichen/accelopt-triton")
+ROOT = Path("/home/wangyichen/DirecTune")
 sys.path.insert(0, "/home/wangyichen/akg/akg_agents/python")
 
 from akg_agents.op.config.config_validator import load_config
@@ -41,8 +41,8 @@ PROBLEMS = [
     "99_Matmul_GELU_Softmax",
 ]
 
-PROBLEM_DIR = Path("/home/wangyichen/accelopt-triton/problems/kb_level2")
-OUTPUT_DIR = Path("/home/wangyichen/accelopt-triton/output/compare")
+PROBLEM_DIR = Path("/home/wangyichen/DirecTune/problems/kb_level2")
+OUTPUT_DIR = Path("/home/wangyichen/DirecTune/output/compare")
 TIMEOUT_PER_PROBLEM = 1200  # 20 min
 
 
@@ -71,7 +71,7 @@ def bridge_model_config():
 
 def extract_akg_task_desc(reference: str) -> str:
     """截取 L2 reference 的 AKG 兼容段（Model class + get_inputs/get_init_inputs），
-    去掉 accelopt 专用的 expanded reference / .pt 权重段。"""
+    去掉 DirecTune 专用的 expanded reference / .pt 权重段。"""
     markers = [
         "\n# --- EXPANDED REFERENCE ---",
         "\n# Frozen weights",

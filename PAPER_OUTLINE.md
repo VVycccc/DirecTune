@@ -1,4 +1,4 @@
-# accelopt-triton 论文大纲
+# DirecTune 论文大纲
 
 > 基于 2026-06 项目进展 + `METHODOLOGY.md` + `EXPERIMENT_REPORT.md`。✅=已有数据，⏳=待补实验。
 
@@ -9,13 +9,13 @@
 
 ## Title 候选
 
-1. **accelopt-triton: Direction-Organized Beam Search for LLM-driven Triton Kernel Optimization**（主选）
+1. **DirecTune: Direction-Organized Beam Search for LLM-driven Triton Kernel Optimization**（主选）
 2. Formalizing the Operator Optimization Playbook: Direction-Driven LLM Agents for GPU Kernels
 3. From Profile to Patch: Replicating Human Expert Kernel Optimization with LLM Agents
 
 ## Abstract（草稿，~200 词）
 
-GPU 算子优化依赖人类专家的 profile-driven 闭环，人力密集、难规模化。现有 LLM kernel agent 多为纯生成式，靠堆资源（强模型 + 多 worker + 多轮 refinement）提正确率，优化阶段弱、搜索盲目同质。本文提出 accelopt-triton：将人类专家招式库形式化为 5 个正交优化方向（① Tile&配置 ② 精度&TC ③ 访存&布局 ④ 融合 ⑤ 算法等价变换），以 NCU 硬件反馈驱动与人类专家同构的 7 步闭环，用方向组织的 beam search 替代盲目 top-k，增量编辑保证正确性不退化，episodic 外循环 + 按算子类型的经验记忆实现跨题泛化。关键洞察：⑤"算得更少"范式收益最高但最难自动化，方向定向采样可系统覆盖——14 题 GEMM+Sum→matvec 等价变换获 17.4×（搜索充分时 35.8×）。KernelBench Level 2 上 20 题中 12 题有效加速，对拍 AKG 纯生成 geomean 2.30× vs 1.51×、胜 8/10。诚实讨论低天花板题预判缺失、Conv 生成、reward hacking 防御等局限。
+GPU 算子优化依赖人类专家的 profile-driven 闭环，人力密集、难规模化。现有 LLM kernel agent 多为纯生成式，靠堆资源（强模型 + 多 worker + 多轮 refinement）提正确率，优化阶段弱、搜索盲目同质。本文提出 DirecTune：将人类专家招式库形式化为 5 个正交优化方向（① Tile&配置 ② 精度&TC ③ 访存&布局 ④ 融合 ⑤ 算法等价变换），以 NCU 硬件反馈驱动与人类专家同构的 7 步闭环，用方向组织的 beam search 替代盲目 top-k，增量编辑保证正确性不退化，episodic 外循环 + 按算子类型的经验记忆实现跨题泛化。关键洞察：⑤"算得更少"范式收益最高但最难自动化，方向定向采样可系统覆盖——14 题 GEMM+Sum→matvec 等价变换获 17.4×（搜索充分时 35.8×）。KernelBench Level 2 上 20 题中 12 题有效加速，对拍 AKG 纯生成 geomean 2.30× vs 1.51×、胜 8/10。诚实讨论低天花板题预判缺失、Conv 生成、reward hacking 防御等局限。
 
 ## 1. Introduction
 
@@ -25,7 +25,7 @@ GPU 算子优化依赖人类专家的 profile-driven 闭环，人力密集、难
   - 盲目采样 beam 同质化（N 个 patch 都改 tile，无语义多样性）
   - workload dispatch（auto-gpu-kernel 34.93×）依赖参数分布，在固定 shape 的 KernelBench 上不适用
 - **1.3 关键观察**：人类专家优化 = profile-driven 闭环 + 隐性招式库；招式可归纳为 5 正交方向；⑤ 算法等价变换最高价值（"算得更少" vs "算得更快"）但最难自动化
-- **1.4 本文方法**：accelopt-triton —— 5 方向形式化 + NCU 7 步闭环 + 方向 beam + 增量编辑保正确性 + episodic 跨题经验
+- **1.4 本文方法**：DirecTune —— 5 方向形式化 + NCU 7 步闭环 + 方向 beam + 增量编辑保正确性 + episodic 跨题经验
 - **1.5 贡献清单**：
   1. 形式化 5 优化方向 + 方向驱动 beam（可判适用集 / 定向采样 / 同向去重，治盲目同质）
   2. NCU-driven 7 步优化闭环（与人类专家流程同构复现，Triton + 增量编辑）
@@ -41,11 +41,11 @@ GPU 算子优化依赖人类专家的 profile-driven 闭环，人力密集、难
 - **2.3 KernelBench 与 workload dispatch 不适用性**：每题固定 shape 无分布可切，只能"算得更快 / 更少" ← work-log 06-04
 - **2.4 问题定义**：给定 PyTorch reference + 固定输入形状，生成正确且快的 Triton kernel，度量 fast_p（正确且 speedup > p 的题占比）
 
-## 3. Method: accelopt-triton
+## 3. Method: DirecTune
 
 - **3.1 系统总览**：baseline profile → 1× seed 生成（L1 v3 / L2+ AKG 前端）→ search → episodic 外循环。**图 1 = 架构图**
 - **3.2 5 优化方向形式化**：**表 1 = 5 方向 × 含义 × 手段 × NCU 信号 × 收益量级**；方向分类器（LLM 语义判定适用集，非 op_type 正则，element-wise 跳 ②、memory-bound 跳 ②、compute-bound 跳 ③）
-- **3.3 NCU-driven 7 步闭环**：**表 2 = 人类专家步骤 ↔ accelopt-triton 实现 ↔ 代码位置**；bottleneck summary 归纳（memory_bound / register_limited / tensor_core_underused / underutilized）。**图 2 = 闭环数据流**
+- **3.3 NCU-driven 7 步闭环**：**表 2 = 人类专家步骤 ↔ DirecTune 实现 ↔ 代码位置**；bottleneck summary 归纳（memory_bound / register_limited / tensor_core_underused / underutilized）。**图 2 = 闭环数据流**
 - **3.4 方向驱动 beam search**：每方向 1 分支 + 1 free_explore 兜底，按分类器优先级（非 latency）截断，同向 patch 去重；对比盲目 top-k breadth 采样
 - **3.5 增量编辑与正确性保证**：`unified_editor` 一次推理内分析瓶颈 + 产 search/replace patch；4 级 CodeMatcher（exact / trimmed / whitespace_norm / fuzzy）；共享验证关卡（anti_pytorch → compile → correctness → benchmark）；champion 兜底只接受 >1% 改进。**图 3 = 增量编辑流程**
 - **3.6 episodic 外循环 + 跨题经验**：`lessons.json` + `by_op_type` 全局策略库 + plateau 检测；两层经验分离（episode 内短期 / 跨 episode 持久）

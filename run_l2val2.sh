@@ -1,6 +1,6 @@
 #!/bin/bash
 # v3 + 权重缓存 修复后的扩大验证：6 道不同融合类型 level2 题
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 export CUDA_VISIBLE_DEVICES=0
 source /home/wangyichen/miniconda3/etc/profile.d/conda.sh
 conda activate forge

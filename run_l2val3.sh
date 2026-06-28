@@ -1,5 +1,5 @@
 #!/bin/bash
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 export CUDA_VISIBLE_DEVICES=0
 source /home/wangyichen/miniconda3/etc/profile.d/conda.sh
 conda activate forge

@@ -1,4 +1,4 @@
-"""Batch run 5 Level 1 problems through accelopt-triton beam search.
+"""Batch run 5 Level 1 problems through DirecTune beam search.
 
 Each problem runs in its own subprocess for CUDA isolation.
 Results saved to output/l1_batch_20260618/
@@ -28,7 +28,7 @@ OUTPUT_ROOT = "output/l1_batch_20260618"
 # ── Worker script (runs inside subprocess) ──
 WORKER_SCRIPT = r'''
 import sys, os, json, asyncio, yaml, time
-sys.path.insert(0, '/home/wangyichen/accelopt-triton')
+sys.path.insert(0, '/home/wangyichen/DirecTune')
 from main import run_search_episode
 from triton_backend import load_problem, profile as triton_profile
 

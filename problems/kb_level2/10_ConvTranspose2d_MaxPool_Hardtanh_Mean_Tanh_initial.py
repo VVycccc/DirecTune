@@ -46,7 +46,7 @@ def get_init_inputs():
 # 验证用下方的 run()（通用，调 Model），不要照抄 nn.Module。
 
 import torch as _torch
-_weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level2/10_ConvTranspose2d_MaxPool_Hardtanh_Mean_Tanh_weights.pt"
+_weights_path = "/home/wangyichen/DirecTune/problems/kb_level2/10_ConvTranspose2d_MaxPool_Hardtanh_Mean_Tanh_weights.pt"
 _weights = None
 _device = None
 

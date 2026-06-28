@@ -39,7 +39,7 @@ def get_init_inputs():
 # 验证用下方的 run()（通用，调 Model），不要照抄 nn.Module。
 
 import torch as _torch
-_weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level2/65_Conv2d_AvgPool_Sigmoid_Sum_weights.pt"
+_weights_path = "/home/wangyichen/DirecTune/problems/kb_level2/65_Conv2d_AvgPool_Sigmoid_Sum_weights.pt"
 _weights = None
 _device = None
 

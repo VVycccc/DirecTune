@@ -42,7 +42,7 @@ def get_init_inputs():
 # 验证用下方的 run()（通用，调 Model），不要照抄 nn.Module。
 
 import torch as _torch
-_weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level2/19_ConvTranspose2d_GELU_GroupNorm_weights.pt"
+_weights_path = "/home/wangyichen/DirecTune/problems/kb_level2/19_ConvTranspose2d_GELU_GroupNorm_weights.pt"
 _weights = None
 _device = None
 

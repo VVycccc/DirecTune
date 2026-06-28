@@ -1286,7 +1286,7 @@ async def _generate_kernel_v3(
 def _extract_akg_task_desc(reference: str) -> str:
     """Extract the AKG-compatible task description from a Level 2 reference.
 
-    Strips accelopt-triton-specific expanded reference sections so AKG's
+    Strips DirecTune-specific expanded reference sections so AKG's
     KernelVerifier sees only the original nn.Module + get_inputs/get_init_inputs.
     """
     markers = [
@@ -1323,7 +1323,7 @@ async def _generate_kernel_akg(
         model_cfg = {"url": "https://api.openai.com/v1", "model": "gpt-4", "api_key": ""}
     timeout_per_gen = config.get("timeout_seconds", 600)
 
-    # Bridge accelopt config.yaml → AKG env vars (AKG reads AIKG_* for API config)
+    # Bridge DirecTune config.yaml → AKG env vars (AKG reads AIKG_* for API config)
     _prev_akg_env = {}
     for _key in ("AIKG_BASE_URL", "AIKG_API_KEY", "AIKG_MODEL_NAME",
                  "AKG_AGENTS_BASE_URL", "AKG_AGENTS_API_KEY", "AKG_AGENTS_MODEL_NAME"):
@@ -1390,7 +1390,7 @@ async def _generate_kernel_akg(
                     _wp = _wp_match.group(1) if _wp_match else ""
                     final_code = final_code + f"""
 
-# --- accelopt shim (.pt weights aligned, cached) ---
+# --- DirecTune shim (.pt weights aligned, cached) ---
 {task_desc}
 
 _weights_path = "{_wp}"
@@ -1410,7 +1410,7 @@ def run(x, *args):
     return _MODEL(x, *args)
 """
 
-                # Benchmark via accelopt's triton_backend
+                # Benchmark via DirecTune's triton_backend
                 lat = None
                 try:
                     fn, err = compile_triton(final_code)

@@ -8,7 +8,7 @@ from datetime import datetime
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
-sys.path.insert(0, "/home/wangyichen/accelopt-triton")
+sys.path.insert(0, "/home/wangyichen/DirecTune")
 from main import run_search_episode
 from triton_backend import load_problem, profile as triton_profile
 
@@ -198,7 +198,7 @@ async def main():
 
     # Summary
     print(f"\n{'='*75}")
-    print("SUMMARY — accelopt-triton beam search (DS4Pro, 3 rounds, breadth=2)")
+    print("SUMMARY — DirecTune beam search (DS4Pro, 3 rounds, breadth=2)")
     print(f"{'='*75}")
     print(f"{'Label':<22} {'Status':<15} {'Baseline':>10} {'Best':>10} {'Speedup':>8} {'Time':>7}")
     print("-" * 75)

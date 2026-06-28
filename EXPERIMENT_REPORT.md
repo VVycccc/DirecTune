@@ -1,4 +1,4 @@
-# accelopt-triton level1/level2 实验报告
+# DirecTune level1/level2 实验报告
 
 > 日期：2026-06-19 ~ 2026-06-22
 > 模型：deepseek-v4-pro（前期）→ autodl GLM-5.2（后期，deepseek 余额耗尽后切换）

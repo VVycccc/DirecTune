@@ -1,14 +1,14 @@
-# accelopt-triton 项目方法论
+# DirecTune 项目方法论
 
-> 用人类专家算子优化理论定位 accelopt-triton：它复现了什么、形式化了什么、差异化在哪、还差什么。用于对外讲述（汇报 / 论文 / 演讲）。
+> 用人类专家算子优化理论定位 DirecTune：它复现了什么、形式化了什么、差异化在哪、还差什么。用于对外讲述（汇报 / 论文 / 演讲）。
 
 ## 一句话定位
 
-accelopt-triton 是把**人类专家的 profile-driven 算子优化闭环**用 LLM agent 自动化的系统：以 NCU 硬件反馈为信号，以"5 个优化方向"为招式库，以 beam search + 经验记忆替代人类专家的"直觉试错 + 个人经验"。
+DirecTune 是把**人类专家的 profile-driven 算子优化闭环**用 LLM agent 自动化的系统：以 NCU 硬件反馈为信号，以"5 个优化方向"为招式库，以 beam search + 经验记忆替代人类专家的"直觉试错 + 个人经验"。
 
 ## 理论坐标：人类专家方法论的三层
 
-| 层次 | 人类专家内容 | accelopt-triton 的位置 |
+| 层次 | 人类专家内容 | DirecTune 的位置 |
 |---|---|---|
 | **性能理论**（why slow/快） | Roofline model、算术强度、memory hierarchy、occupancy vs latency hiding —— 给出性能上限 | **部分复现**：NCU 指标 → bottleneck summary（`memory_bound` / `register_limited` / `tensor_core_underused` / `underutilized`）是 Roofline 分类的工程化。**缺**：算术强度解析预判、性能上限锚定 |
 | **优化模式**（招式库） | fusion / tiling / coalescing / TC / reduction / pipelining / online algo / 等价变换 / autotune | **形式化为 5 方向**（见下），可定向采样 |
@@ -16,7 +16,7 @@ accelopt-triton 是把**人类专家的 profile-driven 算子优化闭环**用 L
 
 ## 5 个优化方向：人类专家招式库的形式化
 
-人类专家脑中是隐性招式，accelopt-triton 把算子优化手段归纳为 5 个正交方向，覆盖优化空间：
+人类专家脑中是隐性招式，DirecTune 把算子优化手段归纳为 5 个正交方向，覆盖优化空间：
 
 | 方向 | 含义 | 典型手段 | NCU 信号 | 收益量级 |
 |---|---|---|---|---|
@@ -26,7 +26,7 @@ accelopt-triton 是把**人类专家的 profile-driven 算子优化闭环**用 L
 | ④ 算子融合 | 多 op 合一 | GEMM+激活+归约, 减中间写回 | memory_bw_util 降 | 1.3-2× |
 | ⑤ 算法等价变换 | 算得更少 | GEMM+Sum→matvec, 预计算, online softmax, im2col | compute 量级降 | 3-8000× |
 
-5 方向基本互斥（一个 patch 通常有一个主方向）。accelopt-triton 把它形式化为三件可计算的东西：
+5 方向基本互斥（一个 patch 通常有一个主方向）。DirecTune 把它形式化为三件可计算的东西：
 
 - **可判定的适用集**：方向分类器按算子语义 + NCU 瓶颈判定哪些方向适用（element-wise 跳 ②、memory-bound 跳 ②、compute-bound 跳 ③）
 - **可定向采样的搜索分支**：每方向一个 beam 分支 + 1 个 free_explore 兜底
@@ -34,9 +34,9 @@ accelopt-triton 是把**人类专家的 profile-driven 算子优化闭环**用 L
 
 这是相对人类专家的**结构化优势**：人容易陷在某一个招式里（反复调 tile），agent 的 beam 强制覆盖多个正交方向。
 
-## 人类专家 7 步闭环 ↔ accelopt-triton 实现
+## 人类专家 7 步闭环 ↔ DirecTune 实现
 
-| 人类专家步骤 | accelopt-triton 实现 | 代码位置 |
+| 人类专家步骤 | DirecTune 实现 | 代码位置 |
 |---|---|---|
 | 1. 基准测量 | baseline profile `def run` reference → baseline_latency + hw_metrics | `main.py` |
 | 2. Profile（NCU） | 采集 `sm__cycles_active` / `dram throughput` / `l2_hit` / `stall_long_scoreboard` | `hardware_profiler.py` |
@@ -74,7 +74,7 @@ accelopt-triton 是把**人类专家的 profile-driven 算子优化闭环**用 L
 ## 建议叙事线（讲述顺序）
 
 1. **问题**：算子优化是人类专家的 profile-driven 闭环，依赖个人经验、难规模化、难复现
-2. **理论坐标**：人类专家方法论三层（理论 / 模式 / 流程），accelopt-triton 复现流程层 + 形式化模式层
+2. **理论坐标**：人类专家方法论三层（理论 / 模式 / 流程），DirecTune 复现流程层 + 形式化模式层
 3. **做法**：NCU 反馈信号 + 5 方向招式库 + beam search + 跨题经验记忆
 4. **差异化**：并行探索 / 经验可泛化 / 等价变换系统搜索 / 长尾投入
 5. **结果**：上述校准数据（强调 ⑤ 的 35.8× 是"算得更少"范式，区别于常规 autotune 的"算得更快"）

@@ -1,15 +1,15 @@
-"""对拍主驱动：accelopt-triton v5（生成+search）vs 原始 AKG（纯生成+profile）。
+"""对拍主驱动：DirecTune v5（生成+search）vs 原始 AKG（纯生成+profile）。
 
 对每道 problem:
-  baseline : bench_baseline(problem) 测 PyTorch reference 延迟（accelopt CUDA event）
+  baseline : bench_baseline(problem) 测 PyTorch reference 延迟（DirecTune CUDA event）
   AKG 侧   : subprocess 跑 akg_compare_test.py（生成+profile）→ akg.json{akg_passed, akg_speedup}
   v5 侧    : subprocess 跑 main.py --rounds 2 --breadth 1 → champion.json{latency_ms}
   v5_speedup = baseline_latency / champion.latency_ms
 
-对比 akg_speedup（AKG do_bench，base/gen 同计时器）vs v5_speedup（accelopt CUDA event，baseline/champion 同计时器）。
+对比 akg_speedup（AKG do_bench，base/gen 同计时器）vs v5_speedup（DirecTune CUDA event，baseline/champion 同计时器）。
 两边各自 speedup 内部公平，跨边比 speedup 相对值（不看绝对 ms）。
 
-正确性各自 verifier 判（AKG 2% 超限统计检验 / accelopt l2norm 1e-2），权重机制不同无法干净统一。
+正确性各自 verifier 判（AKG 2% 超限统计检验 / DirecTune l2norm 1e-2），权重机制不同无法干净统一。
 断点续跑：跳过 result.json 已存在的题。
 """
 import json
@@ -22,7 +22,7 @@ from pathlib import Path
 import torch
 from triton_backend import load_problem, compile_triton, benchmark, _normalize_shape
 
-ROOT = Path("/home/wangyichen/accelopt-triton")
+ROOT = Path("/home/wangyichen/DirecTune")
 PROBLEM_DIR = ROOT / "problems/kb_level2"
 OUTPUT_ROOT = ROOT / "output/compare"
 CONFIG = ROOT / "config.yaml"
@@ -64,7 +64,7 @@ def _make_inputs(problem, device=0):
 
 
 def bench_baseline(problem, device=0):
-    """测 PyTorch reference 的 def run 延迟（accelopt CUDA event）。
+    """测 PyTorch reference 的 def run 延迟（DirecTune CUDA event）。
     level2 reference 的通用 run()=Model(x) 自载 _weights_path（绝对路径，.pt 已存在）。"""
     fn, err = compile_triton(problem.reference)  # 找 def run
     if fn is None:
@@ -197,7 +197,7 @@ def write_report(results):
     v5_better = sum(1 for r in both if r["v5_speedup"] > r["akg_speedup"])
 
     L = []
-    L.append("# accelopt-triton v5 vs 原始 AKG 对拍报告\n")
+    L.append("# DirecTune v5 vs 原始 AKG 对拍报告\n")
     L.append(f"题目数: {n}（{len([r for r in results if not r.get('hard')])} 能生成 + "
              f"{len([r for r in results if r.get('hard')])} 难题追平）\n")
 

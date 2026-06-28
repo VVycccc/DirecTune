@@ -1,4 +1,4 @@
-"""Sequential runner for 5 Level 2 problems through full accelopt-triton pipeline.
+"""Sequential runner for 5 Level 2 problems through full DirecTune pipeline.
 Each problem: Fuser → Generator → Compose → Beam Search (3 rounds).
 Uses subprocess isolation for CUDA safety.
 """
@@ -6,11 +6,11 @@ import subprocess, sys, os, json, time
 from pathlib import Path
 from datetime import datetime
 
-OUTPUT_ROOT = "/home/wangyichen/accelopt-triton/output/l2_batch_20260618"
+OUTPUT_ROOT = "/home/wangyichen/DirecTune/output/l2_batch_20260618"
 PYTHON = "/home/wangyichen/miniconda3/envs/forge/bin/python"
-MAIN = "/home/wangyichen/accelopt-triton/main.py"
-CONFIG = "/home/wangyichen/accelopt-triton/config.yaml"
-PROBLEM_DIR = "/home/wangyichen/accelopt-triton/problems/kb_level2"
+MAIN = "/home/wangyichen/DirecTune/main.py"
+CONFIG = "/home/wangyichen/DirecTune/config.yaml"
+PROBLEM_DIR = "/home/wangyichen/DirecTune/problems/kb_level2"
 
 # 5 matmul/gemm fusion problems (all have weights)
 PROBLEMS = [

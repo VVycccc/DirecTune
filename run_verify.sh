@@ -3,7 +3,7 @@
 # 验证3 A/B: 14题 direction-OFF（对比已跑的 direction-ON 0.1259ms/35.8×）
 # 验证4 回归: 45题 / 76题 direction-ON（确认不破坏已知加速 + champion 纯 Triton）
 # 验证5 classic no-op: classic + direction-on（确认方向开关对 classic 是 no-op、无崩溃）
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 PY=/home/wangyichen/miniconda3/envs/forge/bin/python3
 export CUDA_VISIBLE_DEVICES=0
 

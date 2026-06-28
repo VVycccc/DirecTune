@@ -1,6 +1,6 @@
 #!/bin/bash
 # 清理后验证：3 道覆盖主路径，direction-ON，--rounds 2。
-cd /home/wangyichen/accelopt-triton
+cd /home/wangyichen/DirecTune
 PY=/home/wangyichen/miniconda3/envs/forge/bin/python3
 export CUDA_VISIBLE_DEVICES=0
 run_one () {

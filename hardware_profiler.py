@@ -265,7 +265,7 @@ class NcuProfiler(HardwareProfiler):
 
         # --- temp directory ---
         tag = uuid.uuid4().hex[:8]
-        tmp_dir = os.path.join(tempfile.gettempdir(), f"accelopt_ncu_{tag}")
+        tmp_dir = os.path.join(tempfile.gettempdir(), f"DirecTune_ncu_{tag}")
         os.makedirs(tmp_dir, exist_ok=True)
 
         csv_path = os.path.join(tmp_dir, "metrics.csv")

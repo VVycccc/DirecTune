@@ -1,4 +1,4 @@
-"""Convert KernelBench Level 1 definitions to accelopt-triton Problem format.
+"""Convert KernelBench Level 1 definitions to DirecTune Problem format.
 
 Reads the original flashinfer-bench JSON files and produces:
   1. problems/kb_level1/<name>.json  — simplified Problem with concrete shapes
@@ -36,7 +36,7 @@ def resolve_shape(shape: list | None, axes: dict) -> list[int] | None:
 
 
 def convert_one(definition_path: str, solution_path: str, workload_path: str, out_dir: str) -> str | None:
-    """Convert a single KernelBench problem to accelopt-triton format. Returns problem name."""
+    """Convert a single KernelBench problem to DirecTune format. Returns problem name."""
     with open(definition_path) as f:
         defn = json.load(f)
 
@@ -96,7 +96,7 @@ def convert_one(definition_path: str, solution_path: str, workload_path: str, ou
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Convert KernelBench Level 1 to accelopt-triton format")
+    parser = argparse.ArgumentParser(description="Convert KernelBench Level 1 to DirecTune format")
     parser.add_argument("--kb-defs", type=str, required=True, help="Path to KernelBench definitions/ directory")
     parser.add_argument("--kb-sols", type=str, required=True, help="Path to KernelBench solutions/ directory")
     parser.add_argument("--kb-workloads", type=str, default="", help="Path to KernelBench workloads/ directory (optional)")

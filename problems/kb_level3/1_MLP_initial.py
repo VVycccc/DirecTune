@@ -54,7 +54,7 @@ def get_init_inputs():
 # Triton kernel should implement the same operations using these weight tensors.
 
 import torch as _torch
-_weights_path = "/home/wangyichen/accelopt-triton/problems/kb_level3/1_MLP_weights.pt"
+_weights_path = "/home/wangyichen/DirecTune/problems/kb_level3/1_MLP_weights.pt"
 _weights = None
 _device = None
 

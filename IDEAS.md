@@ -1,6 +1,6 @@
 # Search 阶段改进 Ideas
 
-> 来源：前沿 beam search 算法创新调研（2026-06-25），结合 accelopt-triton v5 Search 架构。
+> 来源：前沿 beam search 算法创新调研（2026-06-25），结合 DirecTune v5 Search 架构。
 > 记录方向 0/2/3：方向 0（按优化方向组织 beam 前沿，是方向 1 多样性惩罚的语义版）、NCU-as-PRM、自适应 breadth。演化（原方向 4）已排除：改动大 + kernel crossover 难定义，暂不信任。方向 5（MCTS）未纳入。
 >
 > **现状基线**：v5 = `unified_editor`（agents.py:854）+ breadth 并行采样 + 串行验证 + champion 兜底。

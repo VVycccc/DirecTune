@@ -262,7 +262,7 @@ async def run_search_episode(
 
 
 async def main():
-    parser = argparse.ArgumentParser(description="AccelOpt-Triton")
+    parser = argparse.ArgumentParser(description="DirecTune")
     parser.add_argument("--config", type=str, required=True, help="Path to YAML config file")
     parser.add_argument("--output", type=str, default=None, help="Override output directory")
     parser.add_argument("--problem", type=str, default=None, help="Override problem path")
