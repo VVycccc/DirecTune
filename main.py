@@ -222,31 +222,7 @@ async def run_search_episode(
     search_start = _time.time()
     time_budget = config.get("search_time_budget", 0)  # 秒，0=不限
 
-    # If initial kernel is not Triton (e.g. PyTorch stub), generate one first
-    if "@triton.jit" not in candidates[0].get("code", ""):
-        print("  Initial kernel is not Triton — generating via Generator...")
-        try:
-            from generator import generate_kernel as _gen
-            # level2 用 akg 前端 + shim：_generate_kernel_akg 的 shim 把 ModelNew(seed0) 适配到
-            # .pt 权重（按参数顺序+形状 copy 绕过层名不匹配）+ def run，使起点 = AKG 生成结果。
-            # 自测 30 题 GroupNorm：v3 退化 reference(1.0×) → akg+shim 1.47× 验证通过。
-            gen_config = dict(config)
-            # level1 (functional 或 Model 式) → v3：akg verifier 要 import Model + 全张量验证，
-            # level1 无 .pt 权重供 shim 适配且张量可能大→OOM。level2+ Compose 失败回退 reference
-            # (含 nn.Module + .pt 权重) → akg+shim（06-26 shim）。恢复 06-18 的 L1 v3 / L2+ akg 路由。
-            gen_config["gen_mode"] = "v3" if "level1" in config.get("problem", "") else "akg"
-            plan = "Generate a correct, high-performance Triton kernel for this computation"
-            gen_result = await _gen(problem, candidates[0]["code"], plan, gen_config)
-            if gen_result and gen_result.get("code"):
-                candidates[0]["code"] = gen_result["code"]
-                if gen_result.get("latency_ms"):
-                    candidates[0]["latency_ms"] = gen_result["latency_ms"]
-                print(f"  Generator ({gen_config['gen_mode']}) → {len(gen_result['code'])} chars, latency={gen_result.get('latency_ms')}ms")
-            else:
-                print("  Generator failed — continuing with original code")
-        except Exception as e:
-            print(f"  Generator failed: {e} — continuing with original code")
-        _torch.cuda.empty_cache()
+    # seed 已在 main pipeline 生成（统一入口，1×）；run_search_episode 纯搜索，不再 in-episode 生成。
 
     all_results: list[dict] = []
 
@@ -424,202 +400,16 @@ async def main():
     with open(initial_path) as f:
         initial_code = f.read()
 
-    # Level 2+ detection: if source defines a nn.Module, run Fuser + Dispatch + Compose
-    is_level2 = "nn.Module" in initial_code
-    composed_kernels = None
-    if is_level2:
-        print("Detected Level 2+ (nn.Module) — running Fuser...")
-        try:
-            from fuser import extract_subgraphs
-            from generator import generate_kernel as gen_kernel
+    # --- 统一入口（单路径）---
+    # 以前按 "nn.Module" in initial_code 分 Fuser 路径 vs direct，导致 Model 式 level1
+    # （有 nn.Module 但无 .pt 权重，91/100 level1）误走 Fuser → Dispatch v3 生成 + Compose
+    # 丢 @triton.jit → in-episode 二次 v3 生成（2×）→ GLM-5.2 慢下超时。现统一成一条：
+    # baseline def run → 1× seed 生成（按 level 选 v3/akg）→ search。Fuser 退役（fuser.py 留代码不删）。
+    # gen_mode：level1 → v3（akg verifier 要 import Model + 全张量验证，level1 无 .pt 权重会
+    #   ImportError/OOM）；level2+ → akg+shim（_generate_kernel_akg 适配 .pt frozen 权重，06-26 验证）。
+    gen_mode = "v3" if "level1" in config.get("problem", "") else "akg"
 
-            subgraphs = await extract_subgraphs(initial_code, config)
-            print(f"Fuser extracted {len(subgraphs)} subgraphs:")
-            for sg in subgraphs:
-                print(f"  [{sg['id']}] {sg['type']}: {len(sg.get('ops',[]))} ops, "
-                      f"inputs={[i['shape'] for i in sg.get('inputs',[])]}, "
-                      f"output={sg.get('output',{}).get('shape')}")
-
-            if not subgraphs:
-                print("[Fuser] No subgraphs extracted — falling back to direct optimization on original problem")
-                # Skip dispatch/compose, proceed directly to baseline profiling
-
-            # Dispatch: generate kernel for each subgraph
-            sub_kernels = []
-            for sg in subgraphs:
-                print(f"  Dispatching {sg['id']}...")
-                ref_code = sg.get("reference_code", "")
-                if not ref_code:
-                    print(f"    No reference code, skipping")
-                    continue
-
-                # Load weights for this subgraph if it has weight_shapes
-                sub_weights = None
-                if sg.get("weight_shapes"):
-                    weights_path = config["initial_solution"].replace("_initial.py", "_weights.pt")
-                    if Path(weights_path).exists():
-                        raw_weights = torch.load(weights_path, map_location="cuda", weights_only=True)
-                        # Map state_dict keys (e.g. "conv_transpose.weight") to
-                        # simplified Fuser keys ("weight", "bias") by matching shapes.
-                        expected = sg["weight_shapes"]
-                        sub_weights = {}
-                        for fuser_key, fuser_shape in expected.items():
-                            if fuser_shape is None:
-                                continue
-                            for raw_key, raw_tensor in raw_weights.items():
-                                if list(raw_tensor.shape) == fuser_shape:
-                                    sub_weights[fuser_key] = raw_tensor
-                                    break
-                        print(f"    Loaded weights from {weights_path}: {len(sub_weights)}/{len(expected)} tensors mapped")
-                    else:
-                        print(f"    Weight file not found: {weights_path}")
-
-                # Build subgraph-specific Problem with concrete shapes
-                sub_inputs = []
-                for inp in sg.get("inputs", []):
-                    norm_shape, err = _normalize_shape(inp.get("shape"))
-                    if err:
-                        print(f"    Subgraph {sg['id']} has non-concrete input shape {inp.get('shape')}: {err}, skipping")
-                        break
-                    sub_inputs.append({**inp, "shape": norm_shape})
-                else:
-                    # Only reached if no break (all inputs normalized)
-                    sub_output = sg.get("output", {})
-                    out_shape, out_err = _normalize_shape(sub_output.get("shape"))
-                    sub_problem = Problem(
-                        name=f"{problem.name}_{sg['id']}",
-                        inputs=sub_inputs,
-                        outputs=[{**sub_output, "shape": out_shape}],
-                        reference=ref_code,
-                    )
-                    plan = _build_dispatch_plan(sg)
-                    # level2 dispatch 用 v3：akg 的 ModelNew 与子图 def ref(x,weights)+frozen 权重不兼容
-                    dispatch_config = dict(config)
-                    dispatch_config["gen_mode"] = "v3"
-                    result = await gen_kernel(sub_problem, ref_code, plan, dispatch_config, weights=sub_weights)
-                    if result:
-                        sub_kernels.append({"id": sg["id"], "code": result["code"], "latency_ms": result.get("latency_ms")})
-                        lat_str = f"{result['latency_ms']:.4f}" if result.get("latency_ms") else "N/A"
-                        print(f"    {sg['id']}: {lat_str} ms")
-                    else:
-                        print(f"    {sg['id']}: generation failed")
-                    continue
-                # If we broke out of the for-else, skip this subgraph
-                print(f"    {sg['id']}: skipped due to shape issues")
-
-            # Compose: chain sub-kernels into one
-            if sub_kernels:
-                print(f"Composing {len(sub_kernels)} sub-kernels...")
-
-                # Build remapped weights file with simplified keys for Compose
-                compose_weights_path = None
-                raw_weights_path = config["initial_solution"].replace("_initial.py", "_weights.pt")
-                if Path(raw_weights_path).exists():
-                    raw = torch.load(raw_weights_path, map_location="cpu", weights_only=True)
-                    unified = {}  # {subgraph_id: {fuser_key: tensor}}
-                    for sg in subgraphs:
-                        if sg["id"] not in [k["id"] for k in sub_kernels]:
-                            continue
-                        sg_weights = {}
-                        for fuser_key, fuser_shape in (sg.get("weight_shapes") or {}).items():
-                            if fuser_shape is None:
-                                continue
-                            for raw_key, raw_tensor in raw.items():
-                                if list(raw_tensor.shape) == fuser_shape:
-                                    sg_weights[fuser_key] = raw_tensor
-                                    break
-                        if sg_weights:
-                            unified[sg["id"]] = sg_weights
-                    if unified:
-                        # Flatten with subgraph-id prefix to avoid key collisions
-                        prefixed = {}
-                        for sg_id, sg_weights in unified.items():
-                            for k, v in sg_weights.items():
-                                prefixed[f"{sg_id}/{k}"] = v
-                        os.makedirs(config["output_dir"], exist_ok=True)
-                        compose_weights_path = str(Path(config["output_dir"]) / "_compose_weights.pt")
-                        torch.save(prefixed, compose_weights_path)
-                        print(f"  Saved remapped weights for Compose: {compose_weights_path} ({len(prefixed)} tensors)")
-                    else:
-                        unified = None
-
-                compose_prompt = Path(config["prompt_dir"]) / "compose.txt"
-                compose_template = open(str(compose_prompt)).read()
-                kernel_list = "\n\n".join(
-                    f"### {k['id']}\n```python\n{k['code']}\n```" for k in sub_kernels
-                )
-                flow = " → ".join(k['id'] for k in sub_kernels)
-
-                # Build weight info for Compose prompt (with prefixed keys)
-                weight_lines = ["| subgraph | prefixed_keys |",
-                                "|----------|---------------|"]
-                for sg in subgraphs:
-                    if sg["id"] in [k["id"] for k in sub_kernels]:
-                        wkeys = sg.get("weight_shapes") or {}
-                        prefixed_keys = [f"{sg['id']}/{k}" for k in wkeys if wkeys[k] is not None]
-                        weight_lines.append(f"| {sg['id']} | {prefixed_keys} |")
-                weight_info = "\n".join(weight_lines) if len(weight_lines) > 2 else "None (no weights)"
-
-                compose_user = (compose_template
-                    .replace("{subgraph_kernels}", kernel_list)
-                    .replace("{data_flow}", flow)
-                    .replace("{weight_info}", weight_info))
-
-                from openai import AsyncOpenAI as _A
-                _fc = config.get("model_frontend", config["model"])
-                _client = _A(base_url=_fc["url"], api_key=_fc["api_key"])
-                resp = await _client.chat.completions.create(
-                    model=_fc["model"],
-                    messages=[{"role": "user", "content": compose_user}],
-                    temperature=0.3, max_tokens=16000,
-                )
-                composed = resp.choices[0].message.content or ""
-                m = re.search(r"```(?:python)?\s*(.*?)```", composed, re.DOTALL)
-                if m:
-                    composed_kernels = m.group(1).strip()
-                    # Inject correct _weights_path — prefer remapped weights if available
-                    real_weights_path = compose_weights_path or config["initial_solution"].replace("_initial.py", "_weights.pt")
-                    if Path(real_weights_path).exists():
-                        # Remove any existing _weights_path assignment (LLM may hallucinate paths).
-                        # 允许缩进：LLM 可能在 run() 内重新赋值 _weights_path = 'weights.pt' (29)
-                        composed_kernels = re.sub(
-                            r'^[ \t]*_weights_path\s*=\s*.*$',
-                            f'_weights_path = {repr(str(real_weights_path))}',
-                            composed_kernels,
-                            flags=re.MULTILINE,
-                        )
-                        # Replace all torch.load("...any.pt"...) with torch.load(_weights_path, ...)
-                        # 允许 torch.load( 与引号间有空格
-                        composed_kernels = re.sub(
-                            r'torch\.load\(\s*["\'][^"\']*\.pt["\']',
-                            'torch.load(_weights_path',
-                            composed_kernels,
-                        )
-                        # 兜底：LLM 可能用 Path("x.pt")/open("x.pt") 绕过 torch.load 正则 (29)
-                        composed_kernels = re.sub(
-                            r'(\b(?:Path|open)\()\s*["\'][^"\']*\.pt["\']',
-                            r'\1_weights_path',
-                            composed_kernels,
-                        )
-                        # If _weights_path still isn't defined, prepend it after imports
-                        if '_weights_path' not in composed_kernels[:500]:
-                            composed_kernels = re.sub(
-                                r'(import torch.*\n)',
-                                f'\\1_weights_path = {repr(str(real_weights_path))}\n',
-                                composed_kernels,
-                                count=1,
-                            )
-                    print(f"Composed kernel generated ({len(composed_kernels)} chars)")
-                    # Use composed kernel as initial solution
-                    initial_code = composed_kernels
-                    initial_path = ""
-                else:
-                    print("Compose: no code block found")
-        except Exception as e:
-            print(f"Fuser/Dispatch/Compose failed: {e}")
-            import traceback; traceback.print_exc()
-
-    # Profile baseline
+    # Profile baseline（def run reference，PyTorch 算；统一入口下 initial_code 恒为 reference）
     print("Profiling baseline...")
     baseline_rtol = adaptive_rel_tol(problem)  # 自适应：level2/level1大K→1e-2，level1小算子→1e-3
     baseline_result = triton_profile(initial_code, problem, timeout_seconds=config.get("timeout_seconds", 300), rel_tol=baseline_rtol)
@@ -632,36 +422,40 @@ async def main():
         if baseline_hw_metrics:
             print(f"Baseline HW metrics collected: {len(baseline_hw_metrics)} fields")
     else:
+        # reference baseline 必须能跑；失败说明 problem reference 本身有 bug（如 24 logsoftmax）。
+        # 统一入口下无 Compose 回退分支（旧逻辑：composed kernel 失败→回退 reference）。
         print(f"Baseline error: {baseline_result.error}")
-        # Composed kernel 验证失败（kernel bug 或 reference bug）→ 回退 reference baseline
-        # (initial.py)，让 search 继续（run_search_episode 检测非 Triton 会二次生成 v3）。
-        # 避免单题 composed kernel 失败直接 sys.exit 拖垮整题。
-        ref_path = config["initial_solution"]
-        ref_code = open(ref_path).read() if Path(ref_path).exists() else ""
-        if ref_code and ref_code != initial_code:
-            print(f"Falling back to reference baseline ({ref_path})...")
-            initial_code = ref_code
-            initial_path = ref_path
-            baseline_result = triton_profile(initial_code, problem, timeout_seconds=config.get("timeout_seconds", 300), rel_tol=baseline_rtol)
-            baseline_hw_metrics = None
-            if baseline_result.latency_ms:
-                if config.get("hw_profiler", {}).get("backend") != "noop":
-                    profiler = _get_profiler(config)
-                    baseline_hw_metrics = profiler.profile(initial_code, problem, config)
-                print(f"Reference baseline latency: {baseline_result.latency_ms:.4f} ms")
+        sys.exit(1)
+    torch.cuda.empty_cache()
+
+    # 生成 Triton seed（1×，统一入口；旧 in-episode 生成已从 run_search_episode 移除此处）。
+    # seed 失败 → 保留 reference seed，unified_editor full_rewrite 兜底（同 68/53 旧路径）。
+    seed_code = initial_code
+    seed_latency = baseline_result.latency_ms
+    if "@triton.jit" not in initial_code:
+        print(f"Generating Triton seed (gen_mode={gen_mode})...")
+        try:
+            from generator import generate_kernel as _gen
+            gen_config = dict(config)
+            gen_config["gen_mode"] = gen_mode
+            plan = "Generate a correct, high-performance Triton kernel for this computation"
+            gen_result = await _gen(problem, initial_code, plan, gen_config)
+            if gen_result and gen_result.get("code"):
+                seed_code = gen_result["code"]
+                seed_latency = gen_result.get("latency_ms", baseline_result.latency_ms)
+                print(f"Generator ({gen_mode}) → {len(seed_code)} chars, latency={seed_latency}ms")
             else:
-                print(f"Reference baseline also failed: {baseline_result.error}")
-                sys.exit(1)
-        else:
-            sys.exit(1)
-    # Clear CUDA memory after baseline profiling
-    import torch as _torch
-    _torch.cuda.empty_cache()
+                print(f"Generator ({gen_mode}) failed — continuing with reference seed")
+        except Exception as e:
+            print(f"Generator failed: {e} — continuing with reference seed")
+        torch.cuda.empty_cache()
+    else:
+        print("Initial code is already Triton — skipping seed generation")
 
     initial_candidate = {
-        "code": initial_code,
+        "code": seed_code,
         "solution_path": initial_path,
-        "latency_ms": baseline_result.latency_ms,
+        "latency_ms": seed_latency,
         "hw_metrics": baseline_hw_metrics,
     }
 
