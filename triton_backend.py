@@ -372,15 +372,32 @@ def _load_fn(source_path: str, entry_point: str):
 def _compare_outputs(kernel_outputs, ref_outputs, rel_tol: float, abs_tol: float):
     if len(kernel_outputs) != len(ref_outputs):
         return False, f"Output count mismatch: kernel={len(kernel_outputs)} ref={len(ref_outputs)}"
+    # 分块对比：避免 materialize 全 diff/float 拷贝（huge tensor 如 [4096,393216]=6GB 会让
+    # (vk-vr).abs() + .float() 多分配 ~3× 张量 → 24GB GPU OOM）。每块 1M 元素(~4MB)增量累加。
+    CHUNK = 1 << 20
     for i, (vk, vr) in enumerate(zip(kernel_outputs, ref_outputs)):
         vk_t = vk if isinstance(vk, torch.Tensor) else torch.as_tensor(vk)
         vr_t = vr if isinstance(vr, torch.Tensor) else torch.as_tensor(vr)
         if vk_t.shape != vr_t.shape:
             return False, f"Output {i} shape mismatch: kernel={tuple(vk_t.shape)} ref={tuple(vr_t.shape)}"
-        diff = (vk_t - vr_t).abs()
-        max_abs = float(diff.max().item()) if diff.numel() else 0.0
-        l2 = float(torch.linalg.vector_norm((vk_t - vr_t).float()).item())
-        l2_ref = float(torch.linalg.vector_norm(vr_t.float()).item())
+        n = vk_t.numel()
+        if n == 0:
+            continue
+        flat_vk = vk_t.reshape(-1)
+        flat_vr = vr_t.reshape(-1)
+        max_abs = 0.0
+        sq_diff = 0.0
+        sq_ref = 0.0
+        for s in range(0, n, CHUNK):
+            e = min(s + CHUNK, n)
+            ck = flat_vk[s:e].float()
+            cr = flat_vr[s:e].float()
+            d = ck - cr
+            max_abs = max(max_abs, float(d.abs().max().item()))
+            sq_diff += float((d * d).sum().item())
+            sq_ref += float((cr * cr).sum().item())
+        l2 = sq_diff ** 0.5
+        l2_ref = sq_ref ** 0.5
         l2_rel = l2 / l2_ref if l2_ref > 0 else l2
         if l2_rel < rel_tol or max_abs < abs_tol:
             continue
@@ -541,7 +558,7 @@ def run_isolated_validation(
         try:
             proc = subprocess.run(
                 [sys.executable, str(runner_path), str(config_path)],
-                cwd=str(tmp),
+                cwd=os.getcwd(),  # 项目根：让 reference 里的相对 _weights_path（level1）能解析（level2 用绝对路径）
                 capture_output=True,
                 text=True,
                 timeout=timeout_seconds,
