@@ -126,7 +126,7 @@ main.py（统一入口，单路径；Fuser 已退役）
       └─ 跨 episode 经验蒸馏 → steering next episode
 ```
 
-> 2026-06-27 统一：以前按 `"nn.Module" in initial_code` 分 Fuser/direct 两路，Model 式 level1（91/100，有 nn.Module 但无 .pt 权重）误走 Fuser → Dispatch v3 + Compose 丢 @triton.jit + in-episode 二次 v3 生成（2×）→ GLM-5.2 慢下超时。现统一成单路径（baseline → 1× seed → search），Fuser/Dispatch/Compose 从 main.py 移除。`fuser.py` / `prompts/compose.txt` / `_build_dispatch_plan` 留代码不删但不再调用（便于回退 / 后续重引入 subgraph 分解）。level2 不依赖 Fuser——`_generate_kernel_akg` 直接从完整 reference 生成 + shim .pt 权重（06-26 在 30/37/99 验证）。
+> 2026-06-27 统一：以前按 `"nn.Module" in initial_code` 分 Fuser/direct 两路，Model 式 level1（91/100，有 nn.Module 但无 .pt 权重）误走 Fuser → Dispatch v3 + Compose 丢 @triton.jit + in-episode 二次 v3 生成（2×）→ GLM-5.2 慢下超时。现统一成单路径（baseline → 1× seed → search），Fuser/Dispatch/Compose 从 main.py 移除。`fuser.py` / `prompts/compose.txt` / `prompts/extract_subgraphs.txt` / `_build_dispatch_plan` / `optimize_loop.py:main_episodic` 已于 2026-06-28 删除（Fuser 完全退役）。level2 不依赖 Fuser——`_generate_kernel_akg` 直接从完整 reference 生成 + shim .pt 权重（06-26 在 30/37/99 验证）。
 
 **Generator（v5 — AKG 全量移植）**:
 - `gen_mode: "akg"`（默认）：vendor AKG 的完整 LangGraph 生成前端
@@ -230,7 +230,7 @@ LLM 凭记忆写的 old_string 常与 baseline 有空白/缩进差异，4 级 fa
 | 文件 | 职责 | 行数 |
 |------|------|------|
 | `main.py` | 入口，自动路由 Level 1/2/3，包含可复用 `run_search_episode()` | ~570 |
-| `fuser.py` | **[退役]** 子图分解（1次 LLM 调用）；2026-06-27 统一入口后不再调用，留代码备回退 | ~90 |
+| `fuser.py` | **[已删除]** 子图分解（1次 LLM 调用）；2026-06-27 统一入口后不再调用，2026-06-28 删除 | — |
 | `generator.py` | generate_kernel 统一入口 + v3/akg 分发 + AKG LangGraphTask 全量前端 + shim | ~1350 |
 | `agents.py` | classic: Planner/Executor/Summarizer；**v5: unified_editor + 动态 skill 检索 + FixCodeGen 增量编辑** | ~750 |
 | `search.py` | 纯 Beam Search + 候选选择 + 经验管理 | ~150 |
