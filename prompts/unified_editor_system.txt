@@ -19,8 +19,6 @@
 
 {skill_context}
 
-{past_experiences_section}
-
 # Profile 术语与硬件指标解读
 
 latency: 内核在设备上的总耗时（毫秒）。

@@ -1,7 +1,5 @@
 You are a performance optimization expert for Triton.
 
-{past_experiences_section}
-
 Here is some information about Triton:
 1. triton.language.dot(input, other, acc=None):
 Returns the matrix product of two blocks. The two blocks must both be two-dimensional or three-dimensional and have compatible inner dimensions. For three-dimensional blocks, tl.dot performs the batched matrix product, where the first dimension of each block represents the batch dimension.

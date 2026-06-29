@@ -7,9 +7,6 @@ Batch experiments:
     for c in configs/*.yaml; do
         python main.py --config "$c" --output "results/$(basename $c .yaml)"
     done
-
-Episodic outer loop (opt-in):
-    python main.py --config config.yaml --episodes 5 --episode-iters 4
 """
 
 import argparse
@@ -40,9 +37,7 @@ def _build_experiences_from_results(
     Replaces the summarizer() LLM call in unified mode. Each result's
     change_description becomes the experience summary; speedup drives the
     positive/negative split that update_experiences expects. Shape matches
-    summarizer() output: {speedup, summary, title} — so optimize_loop's
-    lesson distillation (which reads exp.title/summary/speedup) works
-    unchanged.
+    summarizer() output: {speedup, summary, title}.
     """
     baseline_latencies = {c.get("code", ""): c.get("latency_ms") for c in candidates}
     experiences = []
@@ -75,14 +70,14 @@ async def run_search_episode(
     experiences: list[dict] | None = None,
     episode_id: int = 0,
     episode_output_dir: str | None = None,
-    persistent_lessons: list[dict] | None = None,
 ) -> dict:
     """Run one search episode: multiple beam-search iterations over one kernel.
 
-    This is the core unit that the episodic outer loop repeats.  It runs the
-    standard Planner → Executor → Summarizer cycle for ``config["iters"]``
-    iterations, writing per-iteration checkpoints and returning the final
-    candidates together with the updated experience queue.
+    This is the core one-shot search primitive (also called directly by
+    ``run_l1_simple.py`` / ``run_l1_batch.py``).  It runs the configured
+    ``config["iters"]`` iterations of the Planner → Executor → Summarizer
+    (or unified_editor) cycle, writing per-iteration checkpoints and returning
+    the final candidates together with the updated experience queue.
 
     Parameters
     ----------
@@ -93,15 +88,12 @@ async def run_search_episode(
     config:
         Full configuration dict (iters, breadth, num_samples, output paths, …).
     experiences:
-        Pre-loaded episode-local experience queue.  Pass the output of a
-        previous episode to carry short-term memory across runs.
+        Pre-loaded in-search experience queue.  Carries short-term memory
+        across iterations within this run.
     episode_id:
-        Zero-based episode index used for checkpoint naming.  0 = single-shot.
+        Zero-based index used for checkpoint naming.  0 = single-shot.
     episode_output_dir:
-        Directory for per-episode artefacts.  Defaults to ``config["output_dir"]``.
-    persistent_lessons:
-        Cross-episode distilled lessons (recipes + anti-patterns).  Injected
-        into planner and summarizer prompts to steer the search.
+        Directory for artefacts.  Defaults to ``config["output_dir"]``.
 
     Returns
     -------
@@ -157,7 +149,6 @@ async def run_search_episode(
             # 【融合】unified editor merges planner + executor into one agent.
             results = await unified_editor(
                 candidates, experiences, problem, config,
-                persistent_lessons=persistent_lessons,
                 applicable_directions=applicable_directions,
             )
             print(f"  UnifiedEditor: {len(results)} edits attempted")
@@ -168,13 +159,11 @@ async def run_search_episode(
             num_plans = len(results)  # checkpoint-compat field
         else:
             # 【兼容】classic 3-role path (planner → executor → summarizer), unchanged.
-            plans = await planner(candidates, experiences, problem, config,
-                                  persistent_lessons=persistent_lessons)
+            plans = await planner(candidates, experiences, problem, config)
             print(f"  Planner: {len(plans)} plans generated")
             results = await executor(plans, problem, candidates, config)
             print(f"  Executor: {len(results)} implementations profiled")
-            new_experiences = await summarizer(results, candidates, config,
-                                               persistent_lessons=persistent_lessons)
+            new_experiences = await summarizer(results, candidates, config)
             print(f"  Summarizer: {len(new_experiences)} experiences extracted")
             num_plans = len(plans)
 
@@ -267,9 +256,7 @@ async def main():
     parser.add_argument("--output", type=str, default=None, help="Override output directory")
     parser.add_argument("--problem", type=str, default=None, help="Override problem path")
     parser.add_argument("--initial", type=str, default=None, help="Override initial solution path")
-    parser.add_argument("--iters", type=int, default=None, help="[deprecated] Use --rounds instead")
     parser.add_argument("--rounds", type=int, default=None, help="Total optimization rounds")
-    parser.add_argument("--episode-span", type=int, default=None, help="Rounds per episode boundary (default: config episode_span)")
     parser.add_argument("--breadth", type=int, default=None, help="Override breadth")
     parser.add_argument("--num-samples", type=int, default=None, help="Override num_samples")
     args = parser.parse_args()
@@ -289,9 +276,10 @@ async def main():
     if args.num_samples is not None:
         config["num_samples"] = args.num_samples
 
-    # Resolve rounds: --rounds > --iters > config rounds > config iters
-    total_rounds = args.rounds or args.iters or config.get("rounds") or config.get("iters", 15)
-    episode_span = args.episode_span or config.get("episode_span") or total_rounds
+    # Resolve rounds: --rounds > config rounds (default 15).
+    # run_search_episode reads config["iters"] as the per-run iteration count.
+    total_rounds = args.rounds or config.get("rounds") or 15
+    config["iters"] = total_rounds
 
     os.makedirs(config["output_dir"], exist_ok=True)
 
@@ -363,31 +351,26 @@ async def main():
         "hw_metrics": baseline_hw_metrics,
     }
 
-    # Run unified loop (degenerates to one-shot when episode_span >= rounds)
-    from optimize_loop import run_episodic_loop
-
-    loop_result = await run_episodic_loop(
+    # Run one-shot search. run_search_episode is the reusable primitive (also
+    # called directly by run_l1_simple.py / run_l1_batch.py); config["iters"]=rounds.
+    episode_result = await run_search_episode(
         initial_candidate=initial_candidate,
         problem=problem,
         config=config,
-        rounds=total_rounds,
-        episode_span=episode_span,
-        baseline_latency_ms=baseline_result.latency_ms,
+        experiences=[],
+        episode_id=0,
+        episode_output_dir=config["output_dir"],
     )
-    champion = loop_result["champion"]
-    candidates = [{
-        "code": champion.get("code", ""),
-        "latency_ms": champion.get("latency_ms"),
-        "solution_path": champion.get("solution_path", ""),
-        "hw_metrics": champion.get("hw_metrics"),
-    }]
-    episode_result = {
-        "candidates": candidates,
-        "results": loop_result["episodes"],
-        "best_latency_ms": champion.get("latency_ms"),
-    }
 
+    # Champion = fastest correct candidate. The seed is carried in candidates,
+    # so when no edit improves, the seed is retained (no regression).
     candidates = episode_result["candidates"]
+    valid = [c for c in candidates if c.get("latency_ms") is not None]
+    if valid:
+        champion = min(valid, key=lambda c: c["latency_ms"])
+    else:
+        champion = candidates[0] if candidates else initial_candidate
+    candidates = [champion]
 
     # Final output
     final_path = Path(config["output_dir"]) / "final_results.json"

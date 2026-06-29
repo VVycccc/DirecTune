@@ -141,39 +141,10 @@ def _format_hw_profile(latency: float | None, hw_metrics: dict | None) -> str:
     return "\n".join(lines)
 
 
-def _build_lessons_section(persistent_lessons: list[dict] | None) -> str:
-    """Build the {past_experiences_section} block from persistent lessons.
-
-    Shared by planner (classic) and unified_editor (v5). Episode-local
-    experiences are injected separately by the caller (appended to the
-    system prompt at call time), so this covers only cross-episode lessons.
-    """
-    if not persistent_lessons:
-        return ""
-    recipes = [l for l in persistent_lessons if not l.get("anti_pattern", False)]
-    anti = [l for l in persistent_lessons if l.get("anti_pattern", False)]
-    parts = []
-    if recipes:
-        parts.append("## Cross-Episode Optimization Recipes (proven strategies)\n")
-        for l in recipes[-8:]:  # Most recent 8 recipes
-            parts.append(f"- **{l.get('title', 'Recipe')}**: {l.get('strategy', '')}")
-            focus = l.get("suggested_focus", "")
-            if focus:
-                parts.append(f"  → Suggested focus: {focus}")
-        parts.append("")
-    if anti:
-        parts.append("## Cross-Episode Anti-Patterns (avoid these)\n")
-        for l in anti[-5:]:  # Most recent 5 anti-patterns
-            parts.append(f"- ⚠ **{l.get('title', 'Anti-pattern')}**: {l.get('strategy', '')}")
-        parts.append("")
-    return "\n".join(parts)
-
-
-def _build_planner_system(config: dict, persistent_lessons: list[dict] | None = None) -> str:
+def _build_planner_system(config: dict) -> str:
     path = Path(config["prompt_dir"]) / "planner_system.txt"
     template = _read(str(path))
-    section = _build_lessons_section(persistent_lessons)
-    return _render(template, past_experiences_section=section)
+    return _render(template)
 
 
 def _build_planner_user(kernel_code: str, problem_str: str, profile_str: str, config: dict) -> str:
@@ -207,21 +178,15 @@ async def planner(
     experiences: list[dict],
     problem: Problem,
     config: dict,
-    persistent_lessons: list[dict] | None = None,
 ) -> list[dict]:
     """Generate BREADTH optimization plans per candidate kernel.
 
-    Parameters
-    ----------
-    persistent_lessons:
-        Cross-episode distilled lessons (recipes + anti-patterns).  Injected
-        into the system prompt **before** the Triton reference material so the
-        planner sees strategic guidance first.  Distinct from *experiences*
-        which are episode-local and appended at the end.
+    *experiences* is the in-search short-term memory queue, appended to the
+    system prompt below.
     """
     model_cfg = config.get("model_backend", config["model"])
     client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
-    system = _build_planner_system(config, persistent_lessons=persistent_lessons)
+    system = _build_planner_system(config)
 
     # Inject episode-local experiences into system prompt (after persistent lessons)
     if experiences:
@@ -341,8 +306,7 @@ def _derive_op_type(problem: Problem, config: dict) -> str:
     """Derive the operator_type used for skill filtering.
 
     The Problem dataclass drops op_type from the JSON (triton_backend.load_problem),
-    and optimize_loop._get_op_type() returns None via getattr(problem, "op_type").
-    So we re-read the problem JSON file for the true op_type, then map vocab.
+    so we re-read the problem JSON file for the true op_type, then map vocab.
     Skills with operator_patterns="all" match any type (handled by the matcher).
     """
     # 1. Explicit override in config takes priority.
@@ -517,31 +481,10 @@ async def executor(
 # Summarizer agent
 # ---------------------------------------------------------------------------
 
-def _build_summarizer_system(config: dict, persistent_lessons: list[dict] | None = None) -> str:
+def _build_summarizer_system(config: dict) -> str:
     path = Path(config["prompt_dir"]) / "summarizer_system.txt"
     template = _read(str(path))
-
-    # Build {past_lessons_context} — gives the summarizer awareness of what
-    # has already been learned so it can emit novel / refined lessons.
-    context = ""
-    if persistent_lessons:
-        recipes = [l for l in persistent_lessons if not l.get("anti_pattern", False)]
-        anti = [l for l in persistent_lessons if l.get("anti_pattern", False)]
-        parts = ["\n# Past Cross-Episode Lessons (already known)\n"]
-        if recipes:
-            parts.append("## Previously identified recipes:")
-            for l in recipes[-5:]:
-                parts.append(f"- {l.get('title', '')}: {l.get('strategy', '')[:200]}")
-            parts.append("")
-        if anti:
-            parts.append("## Previously identified anti-patterns:")
-            for l in anti[-5:]:
-                parts.append(f"- ⚠ {l.get('title', '')}: {l.get('strategy', '')[:200]}")
-            parts.append("")
-        parts.append("Avoid re-discovering the same lessons. Focus on **new, distinct** insights.\n")
-        context = "\n".join(parts)
-
-    return _render(template, past_lessons_context=context)
+    return _render(template)
 
 
 def _build_summarizer_user(
@@ -568,25 +511,17 @@ async def summarizer(
     executor_results: list[dict],
     candidates: list[dict],
     config: dict,
-    persistent_lessons: list[dict] | None = None,
 ) -> list[dict]:
     """Extract optimization experiences from slow-fast kernel pairs.
 
     Uses the same threshold-based filtering as the original AccelOpt:
     positive plans (speedup > max_threshold) and negative (speedup < 1/min_threshold).
-
-    Parameters
-    ----------
-    persistent_lessons:
-        Cross-episode lessons already recorded.  Injected into the system prompt
-        so the summarizer avoids re-discovering identical insights and produces
-        novel, more refined lessons instead.
     """
     from search import filter_experiences
 
     model_cfg = config.get("model_backend", config["model"])
     client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
-    system = _build_summarizer_system(config, persistent_lessons=persistent_lessons)
+    system = _build_summarizer_system(config)
 
     positive, negative = filter_experiences(
         executor_results,
@@ -680,12 +615,11 @@ def _verify_code(code: str, problem: Problem, timeout: int) -> tuple[ProfileResu
 
 
 def _build_unified_system(
-    config: dict, problem: Problem, persistent_lessons: list[dict] | None = None,
+    config: dict, problem: Problem,
 ) -> str:
-    """System prompt for the unified editor: dynamic skill + lessons + triton ref."""
+    """System prompt for the unified editor: dynamic skill + triton ref."""
     prompt_dir = Path(config["prompt_dir"])
     template = _read(str(prompt_dir / "unified_editor_system.txt"))
-    section = _build_lessons_section(persistent_lessons)
     skill_ctx = _load_skill_context_dynamic(config, problem)
     triton_ref = ""
     ref_path = prompt_dir / "triton_api_reference.md"
@@ -695,7 +629,6 @@ def _build_unified_system(
         template,
         triton_api_ref=triton_ref,
         skill_context=skill_ctx,
-        past_experiences_section=section,
     )
 
 
@@ -946,7 +879,6 @@ async def unified_editor(
     experiences: list[dict],
     problem: Problem,
     config: dict,
-    persistent_lessons: list[dict] | None = None,
     applicable_directions: list[dict] | None = None,
 ) -> list[dict]:
     """Unified editing agent (v5): merges planner + executor.
@@ -956,10 +888,8 @@ async def unified_editor(
     full rewrite when a patch fails to apply or verification fails. Returns
     executor-result-shaped dicts directly consumable by select_candidates.
 
-    Episode-local `experiences` and cross-episode `persistent_lessons` are both
-    injected into the system prompt (the former appended, the latter via the
-    {past_experiences_section} placeholder) — same separation as the classic
-    planner.
+    In-search `experiences` (short-term memory) are appended to the system
+    prompt.
 
     Direction-organized frontier (方向 0, opt-in): when ``applicable_directions``
     is provided and ``config.direction_organized_frontier`` is true, sampling
@@ -971,9 +901,9 @@ async def unified_editor(
     """
     model_cfg = config.get("model_backend", config["model"])
     client = AsyncOpenAI(base_url=model_cfg["url"], api_key=model_cfg["api_key"])
-    system = _build_unified_system(config, problem, persistent_lessons)
+    system = _build_unified_system(config, problem)
 
-    # Inject episode-local experiences into system prompt (after persistent lessons)
+    # Inject in-search experiences into system prompt
     if experiences:
         exp_lines = ["\n# This Episode's Optimization Experiences\n"]
         for i, exp in enumerate(experiences):

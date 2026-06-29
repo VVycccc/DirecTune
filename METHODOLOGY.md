@@ -41,25 +41,25 @@ DirecTune 是把**人类专家的 profile-driven 算子优化闭环**用 LLM age
 | 1. 基准测量 | baseline profile `def run` reference → baseline_latency + hw_metrics | `main.py` |
 | 2. Profile（NCU） | 采集 `sm__cycles_active` / `dram throughput` / `l2_hit` / `stall_long_scoreboard` | `hardware_profiler.py` |
 | 3. Roofline 定位 | bottleneck summary 归纳（memory / compute / latency bound） | `agents.py:_format_hw_profile` |
-| 4. 瓶颈归因 | slow/fast profile 对比提炼"瓶颈 → 改动 → 指标变化 → 性能结果" | `summarizer` / episode 蒸馏 |
+| 4. 瓶颈归因 | slow/fast profile 对比提炼"瓶颈 → 改动 → 指标变化 → 性能结果" | `summarizer` |
 | 5. 对症下药 | `unified_editor` 一次推理内分析瓶颈 + 产 search/replace patch（按 5 方向定向采样） | `agents.py:unified_editor` |
 | 6. 验证正确性 | `_verify_code` 共享关卡：anti_pytorch → compile → correctness → benchmark | `triton_backend.py` |
-| 7. 迭代 | beam search 多轮 + episodic 外循环 + lesson 蒸馏 + plateau 检测 | `search.py` / `optimize_loop.py` |
+| 7. 迭代 | beam search 多轮迭代 + in-search experience 记忆（`update_experiences`） | `search.py` |
 
 **关键论点**：流程层与人类专家**同构**——这是刻意复现，不是偶然。差异集中在"招式选择"和"经验积累"两处，用 LLM + 搜索替代人类直觉。
 
 ## agent 相对人类专家的差异化优势
 
 1. **并行探索**：beam search 同时验证多个优化假设；人类专家串行试错
-2. **经验可复现、可泛化**：`lessons.json` + `by_op_type` 全局策略库跨题积累；人类经验在脑子里、难迁移、易流失
+2. **经验可复现**：in-search experience 队列（`update_experiences`）跨 iter 累积优化经验、可复现；人类经验在脑子里、难迁移、易流失
 3. **数学等价变换的系统性搜索**：14 题 GEMM+Sum→matvec（35.8×）——人类专家需灵光一现，agent 靠 ⑤ 方向定向采样 + 多轮搜索系统性覆盖
-4. **不知疲倦的长尾投入**：episodic 外循环 + plateau 检测，可在单题上持续迭代
+4. **不知疲倦的长尾投入**：多轮 beam search + `search_time_budget` 早停保 best-so-far，可在单题上持续迭代
 
 ## 当前 gap：人类专家会做、agent 还没做好
 
 1. **算术强度预判**：人类专家先算"这题理论带宽下限、离屋顶多远"，对低天花板题（KernelBench L1 激活/pooling）直接放弃；agent 倾向盲目试 → 浪费算力。可加 pre-search 理论带宽估算模块跳过低天花板题
 2. **性能上限锚定 / 防 reward hacking**：人类专家知道"这算子最多到 X"，看到异常高 speedup 会警觉；agent 看到 35× 就当成功。需要 NCU 指标作为 step-level 验证信号辅助判断
-3. **⑤ 算法等价变换稳定性**：最高价值但靠 LLM 隐式知识，不稳定；人类专家有结构化"算子 → 等价高效算法"映射。`by_op_type` 策略库在补，但偏经验归纳、缺理论层
+3. **⑤ 算法等价变换稳定性**：最高价值但靠 LLM 隐式知识，不稳定；人类专家有结构化"算子 → 等价高效算法"映射。缺结构化等价知识库（未来工作）
 4. **working set 解析下界**：tiling 大小人类专家有解析约束（tile 须装进 shared mem），agent 靠 autotune 暴力搜
 
 ## 讲述用的核心数据（校准点）
@@ -75,7 +75,7 @@ DirecTune 是把**人类专家的 profile-driven 算子优化闭环**用 LLM age
 
 1. **问题**：算子优化是人类专家的 profile-driven 闭环，依赖个人经验、难规模化、难复现
 2. **理论坐标**：人类专家方法论三层（理论 / 模式 / 流程），DirecTune 复现流程层 + 形式化模式层
-3. **做法**：NCU 反馈信号 + 5 方向招式库 + beam search + 跨题经验记忆
+3. **做法**：NCU 反馈信号 + 5 方向招式库 + beam search + in-search 经验记忆
 4. **差异化**：并行探索 / 经验可泛化 / 等价变换系统搜索 / 长尾投入
 5. **结果**：上述校准数据（强调 ⑤ 的 35.8× 是"算得更少"范式，区别于常规 autotune 的"算得更快"）
 6. **诚实 gap + 未来**：理论层预判、reward hacking 防御、⑤ 稳定性

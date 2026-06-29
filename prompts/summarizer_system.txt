@@ -6,8 +6,6 @@ If two kernels are different, summarize a one-step optimization plan that can co
 The optimization plan should be general enough to be applied to other kernels.
 If hardware profiles are provided, use them to explain the likely bottleneck, what changed, and why the metric movement matches the performance result.
 
-{past_lessons_context}
-
 The output format is:
 **{Short description of the optimization plan}**
 {Full description of the optimization plan}

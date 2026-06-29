@@ -7,7 +7,7 @@
 | 版本 | git tag | 内容 |
 |------|---------|------|
 | v4 | `v4` (78a520a) | Search 三角色 beam search（planner→executor→summarizer）+ executor 全量静态 skill（72KB）+ 全量重写重试。Generator 为 AKG v5 全量前端。 |
-| v5 | `v5` (7a14472) | Search 统一编辑 agent：融合 planner+executor 为单 agent、动态 skill 检索（72KB→~20KB）、FixCodeGen 增量编辑（默认 search/replace，失败回退全量重写）、移除每轮 summarizer（记忆层靠 episode 边界蒸馏）。`search_mode` 开关保留 classic。 |
+| v5 | `v5` (7a14472) | Search 统一编辑 agent：融合 planner+executor 为单 agent、动态 skill 检索（72KB→~20KB）、FixCodeGen 增量编辑（默认 search/replace，失败回退全量重写）、移除每轮 summarizer（in-search experience 靠 `update_experiences` 跨 iter 累积）。`search_mode` 开关保留 classic。 |
 
 > 注：此处 v4/v5 指 **Search 架构版本**；Generator 内部版本号（v3/v5 AKG 前端）独立。
 
@@ -17,20 +17,11 @@
 conda activate forge
 cd /home/wangyichen/DirecTune
 
-# 一次性优化（原有路径）
+# 一次性优化（one-shot search）
 python main.py --config config.yaml \
     --problem problems/kb_level1/01_square_matrix_multiplication.json \
     --initial problems/kb_level1/01_square_matrix_multiplication_initial.py \
-    --iters 3 --breadth 2 --num-samples 1
-
-# Episodic 外循环优化（新增 opt-in）
-python main.py --config config.yaml \
-    --problem problems/kb_level1/01_square_matrix_multiplication.json \
-    --initial problems/kb_level1/01_square_matrix_multiplication_initial.py \
-    --episodes 5 --episode-iters 4
-
-# 或直接用 orchestrator
-python optimize_loop.py --config config.yaml --episodes 5 --episode-iters 4
+    --rounds 3 --breadth 2 --num-samples 1
 ```
 
 API 配置在 `config.yaml` 里，当前使用 DS4Pro (`api.deepseek.com/v1`, model `deepseek-v4-pro`)。
@@ -106,7 +97,7 @@ baseline 源码不一定总是直接包含可被正则提取的 `@triton.jit def
 - 如果提取不到，就退化为 **profile 所有实际启动的 kernel**，再优先选 `sm__cycles_active.avg` 最大的热点行做汇总；
 - 因此 baseline 即使不是最标准的内联 Triton 写法，也更有机会拿到可用的 NCU 指标，而不是直接跳过。
 
-## 架构：统一单路径入口（baseline → 1× seed 生成 → search）+ 可选 Episodic 外循环
+## 架构：统一单路径入口（baseline → 1× seed 生成 → search）
 
 ```
 main.py（统一入口，单路径；Fuser 已退役）
@@ -117,16 +108,12 @@ main.py（统一入口，单路径；Fuser 已退役）
  │   │   └─ akg → _generate_kernel_akg（vendored AKG LangGraph + shim 适配 .pt frozen 权重）
  │   │       └─ akg_frontend/  # Vendored AKG akg_agents 包 (350 py, 6.9M)
  │   └─ seed 失败 → 保留 reference，unified_editor full_rewrite 兜底（同 68/53 旧路径）
- ├─ search.py: run_search_episode(initial_candidate=seed) 按 config.search_mode 分支:
- │   ├─ unified (v5 默认): agents.unified_editor() 单 agent 编辑 + 验证环
- │   └─ classic: planner→executor→summarizer 三角色 beam search
- └─ optimize_loop.py  # [opt-in] Episodic 外循环
-      ├─ 重复短 episode 调用 run_search_episode()
-      ├─ episode_store.py   # 持久化 lessons + champion + plateau 检测
-      └─ 跨 episode 经验蒸馏 → steering next episode
+ └─ search.py: run_search_episode(initial_candidate=seed) 按 config.search_mode 分支:
+     ├─ unified (v5 默认): agents.unified_editor() 单 agent 编辑 + 验证环
+     └─ classic: planner→executor→summarizer 三角色 beam search
 ```
 
-> 2026-06-27 统一：以前按 `"nn.Module" in initial_code` 分 Fuser/direct 两路，Model 式 level1（91/100，有 nn.Module 但无 .pt 权重）误走 Fuser → Dispatch v3 + Compose 丢 @triton.jit + in-episode 二次 v3 生成（2×）→ GLM-5.2 慢下超时。现统一成单路径（baseline → 1× seed → search），Fuser/Dispatch/Compose 从 main.py 移除。`fuser.py` / `prompts/compose.txt` / `prompts/extract_subgraphs.txt` / `_build_dispatch_plan` / `optimize_loop.py:main_episodic` 已于 2026-06-28 删除（Fuser 完全退役）。level2 不依赖 Fuser——`_generate_kernel_akg` 直接从完整 reference 生成 + shim .pt 权重（06-26 在 30/37/99 验证）。
+> 2026-06-27 统一：以前按 `"nn.Module" in initial_code` 分 Fuser/direct 两路，Model 式 level1（91/100，有 nn.Module 但无 .pt 权重）误走 Fuser → Dispatch v3 + Compose 丢 @triton.jit + in-episode 二次 v3 生成（2×）→ GLM-5.2 慢下超时。现统一成单路径（baseline → 1× seed → search），Fuser/Dispatch/Compose 从 main.py 移除。`fuser.py` / `prompts/compose.txt` / `prompts/extract_subgraphs.txt` / `_build_dispatch_plan` 已于 2026-06-28 删除（Fuser 完全退役）；`optimize_loop.py` + `episode_store.py`（episodic 外循环）于 2026-06-29 全删，main.py 直连 `run_search_episode`。level2 不依赖 Fuser——`_generate_kernel_akg` 直接从完整 reference 生成 + shim .pt 权重（06-26 在 30/37/99 验证）。
 
 **Generator（v5 — AKG 全量移植）**:
 - `gen_mode: "akg"`（默认）：vendor AKG 的完整 LangGraph 生成前端
@@ -136,40 +123,33 @@ main.py（统一入口，单路径；Fuser 已退役）
 - API 桥接：`config.yaml` 的 `model_frontend` → 自动映射到 AKG 环境变量
 - 兜底：v1/v2/v3/v4 路径保留，通过 `gen_mode` 切换
 
-**Episodic 外循环**（借鉴 auto-gpu-kernel 的设计）:
-- 把每次 Search 视为一个短 episode，重复多次
-- Episode 之间通过 `lessons.json` / `LESSONS.md` 持久化可泛化优化经验
-- `champion.json` 管理跨 episode 的最佳内核（只接受 >1% 改进）
-- `detect_plateau()` 检测停滞并自动调整下一 episode 策略（breadth、iters 等）
-- `prompts/planner_system.txt` 和 `summarizer_system.txt` 的 `{past_experiences_section}` / `{past_lessons_context}` 占位符注入跨 episode 知识
-
 **Search 阶段（v5 统一编辑 agent，`search_mode: unified`）**:
 - `unified_editor()` 合并 planner+executor 为单 agent：一次推理内分析瓶颈 + 产 search/replace patch，消除自然语言交接损耗
 - 多次采样（`breadth`）产生前沿多样性，LLM 调用并行、验证串行（GPU 安全）
 - 默认 FixCodeGen 增量编辑（`parse_modifications` + `DiffApplier`），patch 失败或连续验证失败回退全量重写（规则化简，无 Conductor LLM，`unified_fail_threshold` 控制回退次数）
 - 动态 skill 检索：`_load_skill_context_dynamic()` 按 op_type 选 skill（72KB→~20KB），替代全量静态；`_derive_op_type` 重读 problem JSON 拿真 op_type
-- 移除每轮 summarizer：`_build_experiences_from_results()` 从 change_description 产 experience，记忆层靠 episode 边界蒸馏（optimize_loop 零改动）
+- 移除每轮 summarizer：`_build_experiences_from_results()` 从 change_description 产 experience，in-search 短期记忆靠 `update_experiences` 跨 iter 累积
 - `search_mode: classic` 保留 v4 三角色路径供消融
 
 #### 方向 0：按优化方向组织 beam 前沿（opt-in，`direction_organized_frontier`）
 
 治 v5 breadth 同质 + 给 beam width 语义依据。默认关，开启后仅 unified 模式生效（classic no-op）。三件事，全 gated on `direction_organized_frontier`：
 
-1. **方向分类器**（`agents.py:determine_applicable_directions`，每 episode 1 次 LLM）：按**算子语义**判定 ① Tile/② precision-TC/③ mem-layout/④ fusion/⑤ algo-equiv 哪些适用 + 每方向一句采样指令，按预期收益排序。NCU 瓶颈仅调优先级不作适用性闸门 → noop profiler 下也能判。fallback=全 5 方向（② 含 matmul guard）。prompt=`prompts/direction_classifier_system.txt`。
+1. **方向分类器**（`agents.py:determine_applicable_directions`，每 run 1 次 LLM）：按**算子语义**判定 ① Tile/② precision-TC/③ mem-layout/④ fusion/⑤ algo-equiv 哪些适用 + 每方向一句采样指令，按预期收益排序。NCU 瓶颈仅调优先级不作适用性闸门 → noop profiler 下也能判。fallback=全 5 方向（② 含 matmul guard）。prompt=`prompts/direction_classifier_system.txt`。
 2. **定向采样**（`unified_editor` 加 `applicable_directions` param）：方向模式每 candidate 采「每适用方向 1 patch + 1 free_explore 兜底」，`branch_id` 带方向标签（`dir_5_algo_equiv`），`asyncio.gather` 并行采（非同质 `_gather_llm`）；legacy 模式原样 `_gather_llm(n=breadth)`。
 3. **按方向选前沿**（`search.py:select_candidates_by_direction`，不改共享 `select_candidates`）：每方向留最快 patch，按**分类器优先级**（非 latency）截断到 `direction_max_width`，free_explore 豁免。返回 shape 与 `select_candidates` 一致 → main.py 下游零改动。
 
 **main.py 集成**：`run_search_episode` iter 循环前算一次方向（仅 unified+开关开），传入 `unified_editor`，选择分支 `if applicable_directions:` 切 `select_candidates_by_direction`。`applicable_directions` 仅非 None（即 enabled）时走方向选择，否则原 `select_candidates` —— classic/默认零回归。
 
-**关键决策**：不按 latency 截断方向（早期 latency 是差的假设价值代理，会误杀需多轮解锁的 ⑤）；每 episode 算一次（算子语义稳定，per-iter 瓶颈已由 `_format_hw_profile` 独立喂 unified_editor）。
+**关键决策**：不按 latency 截断方向（早期 latency 是差的假设价值代理，会误杀需多轮解锁的 ⑤）；每 run 算一次（算子语义稳定，per-iter 瓶颈已由 `_format_hw_profile` 独立喂 unified_editor）。
 
 **验证**（2026-06-26）：14_Gemm_Divide_Sum_Scaling e2e，分类器判 ⑤ algo_equiv 适用且排第一，iter 1 系统性搜到 GEMM+Sum→matvec（champion=`fused_matvec_kernel`，0.1259ms，35.80× vs generator 初始 4.5ms，纯 Triton），比对拍时 breadth 撞上的 33.71× 还快。详见 work-log 2026-06-26。
 
-**已知限制**（MVP）：经验记忆/plateau 检测方向盲（方向模式 `breadth` override 空转）；mid-iteration 超时靠 `search_time_budget` 兜底；方向截断不轮转靠 free_explore 兜底。
+**已知限制**（MVP）：mid-iteration 超时靠 `search_time_budget` 兜底；方向截断不轮转靠 free_explore 兜底。
 
 #### 增量编辑执行流程（`agents.py:854 unified_editor` → `:771 _unified_edit_one`）
 
-输入 `candidates` 均为已验证正确的 baseline 内核。准备两套 prompt：增量用 `system`（triton_api_ref + skill_context + lessons + 硬件指标解读，`_build_unified_system:682`），回退用 `full_rewrite_system`（skill + executor_system.txt，`:886`）。
+输入 `candidates` 均为已验证正确的 baseline 内核。准备两套 prompt：增量用 `system`（triton_api_ref + skill_context + 硬件指标解读，`_build_unified_system:682`），回退用 `full_rewrite_system`（skill + executor_system.txt，`:886`）。
 
 ```
 for each candidate (baseline 内核):
@@ -212,16 +192,16 @@ LLM 凭记忆写的 old_string 常与 baseline 有空白/缩进差异，4 级 fa
 |------|------|---------|
 | skill 内容（13 个 SKILL.md）+ 检索机制（Catalog + 7 filter + render） | AKG | **直接 import** akg_frontend/，运行时依赖 |
 | 增量编辑工具（`fix_code_gen.py` CodeMatcher/DiffApplier） | AKG diff_utils.py **移植** | 已脱离 AKG 包，版权 DirecTune |
-| unified_editor prompt + NCU 反馈 + lessons + op_type 适配 | DirecTune 自己 | — |
+| unified_editor prompt + NCU 反馈 + op_type 适配 | DirecTune 自己 | — |
 
-对比：Generator 阶段 Coder/Conductor/Verifier/FixCodeGen/Skill 全是 vendored AKG 直接 import；Search 只复用 skill + 增量编辑两样，prompt 和反馈环自己写（因要对接 NCU + episode 经验 + RTX 3090，AKG 没有）。去 AKG 依赖时 `fix_code_gen` 不用动，skill 检索需自重写 catalog。
+对比：Generator 阶段 Coder/Conductor/Verifier/FixCodeGen/Skill 全是 vendored AKG 直接 import；Search 只复用 skill + 增量编辑两样，prompt 和反馈环自己写（因要对接 NCU + RTX 3090，AKG 没有）。去 AKG 依赖时 `fix_code_gen` 不用动，skill 检索需自重写 catalog。
 
 #### 正确率保证机制
 
 增量编辑不"保证改对"，保证"不退化"：
 - baseline 已验证正确，增量只替换 old_string，**未改部分天然正确**（接口/helper/imports/索引原封保留）
 - 每次改动过 `_verify_code` **共享关卡**（增量与全量重写同一套：anti_pytorch → compile → correctness → benchmark），不过即丢弃
-- **champion 兜底**（`episode_store`）：只接受 >1% 改进且 correct，某轮全失败保留旧 champion
+- **best-so-far 兜底**：champion = 最快 correct 候选（seed 一直在候选里），某轮全失败保留 seed（不退化）
 - 缩小改动表面积 = 降低弱模型改坏对的代码的概率（治 v4 "全量重写改坏原本对的代码"）
 - 局限：保证"不比 baseline 差"，不保证"一定改进"；old_string 4 级匹配全失败 → 回退全量重写
 
@@ -235,8 +215,6 @@ LLM 凭记忆写的 old_string 常与 baseline 有空白/缩进差异，4 级 fa
 | `agents.py` | classic: Planner/Executor/Summarizer；**v5: unified_editor + 动态 skill 检索 + FixCodeGen 增量编辑** | ~750 |
 | `search.py` | 纯 Beam Search + 候选选择 + 经验管理 | ~150 |
 | `triton_backend.py` | 编译/计时/正确性/反PyTorch检测 | ~370 |
-| **`optimize_loop.py`** | **Episodic 外循环 orchestrator** | ~590 |
-| **`episode_store.py`** | **持久化 lessons/champion + plateau 检测 + lesson 蒸馏** | ~510 |
 | `akg_frontend/` | **Vendored AKG akg_agents 包** (350 py, 6.9M) | — |
 
 **prompts 可变部分**：每个 prompt 独立一个 .txt，`{var}` 占位符。改 prompt 不需要改代码。
@@ -245,18 +223,9 @@ LLM 凭记忆写的 old_string 常与 baseline 有空白/缩进差异，4 级 fa
 
 ```yaml
 model: {url, model, api_key}    # LLM 配置
-iters, breadth, num_samples     # DirecTune 超参
+rounds, breadth, num_samples     # DirecTune 超参
 gen_workers, gen_refinement_rounds  # Generator 超参
 problem, initial_solution       # 路径
-
-# Episodic 外循环配置（新增，通过 --episodes 启用）
-episodic:
-  episodes: 5                   # Episode 数量
-  episode_iters: 4              # 每 episode 迭代数
-  plateau_window: 3             # 停滞检测窗口
-  plateau_marginal_speedup: 1.01
-  plateau_high_failure_rate: 0.7
-  max_lessons: 50               # 最大持久化经验数
 
 # 方向 0：按优化方向组织 beam 前沿（opt-in，仅 unified 模式生效）
 direction_organized_frontier: false   # true 启用 LLM 方向分类 + 定向采样
@@ -341,22 +310,6 @@ Conductor → Coder / FixCodeGen / END
 - 多层 Linear/Conv 权重可达 2.6GB
 - Fuser + Dispatch 可拆解，但大规模 Triton 生成受限
 
-### Episodic 外循环设计
-- **Opt-in**: `--episodes` 未设置时走原有一次性路径，行为完全不变
-- **两层经验分离**: `search.py` 的 `experiences` 是 episode 内短期记忆，`episode_store.py` 的 `lessons.json` 是跨 episode 持久化经验
-- **Champion 管理**: 只接受 >1% 改进且 correct 的内核；失败 episode 保留旧 champion；历史完整记录
-- **Plateau 检测**: 3 个信号（边际改进、高失败率、champion 停滞），规则驱动无需额外 LLM 调用
-- **Prompt 注入**: `{past_experiences_section}`（持久化经验）和 episode 内 `experiences`（短期记忆）在 planner system prompt 中明确分开
-- **产物结构**:
-  ```
-  output/
-  ├── episodes/ep_001/{checkpoint_iter*.json, episode_summary.json}
-  ├── lessons.json        ← 机器可读
-  ├── LESSONS.md          ← 人类可读
-  ├── champion.json       ← 跨 episode 最佳内核
-  └── episodic_report.json
-  ```
-
 ## 已知限制
 
 1. **大权重 (2GB+)**: 受 24GB GPU 限制
@@ -379,7 +332,7 @@ model_backend:   # Planner + Executor + Summarizer → DS4Pro
 
 不配置时 fallback 到 `model`，向后兼容。
 
-改动文件：`config.yaml`, `fuser.py:137`, `generator.py:465`, `main.py:357`, `optimize_loop.py:505`, `agents.py:217/295/495`
+改动文件：`config.yaml`, `fuser.py:137`, `generator.py:465`, `main.py:357`, `optimize_loop.py:505`（文件已删除）, `agents.py:217/295/495`
 
 ### Conv 流水线 7 项修复
 
@@ -561,7 +514,7 @@ _worker()
 - **成功率**：AKG 11/12，v5 **8/12**（v5 不及 AKG）——难题组 0/4 生成出 Triton
 - **加速比**（能生成组 8 题）：v5 明显提升 4 题（14/45/55/76）、持平 2 题、略输 2 题
   - 14 题 33×（search 发现 GEMM+Sum→matvec 等价融合，计算量减 8000×，"算得更少"非"算得更快"）
-- **v5_passed 判定 bug**（已修）：原 `latency>0` 误判退化为 reference 的题为 passed；改为检查 champion code 含 `@triton.jit`
+- **v5_passed 判定 bug**（已修）：原 `latency>0` 误判退化为 reference 的题为 passed；改为检查 best candidate code 含 `@triton.jit`
 
 ### 关键发现：level2 用 v3 是接口妥协
 v5 level2 generator 用 **v3**（非 AKG 前端），因 AKG 前端与 level2 `.pt` 权重接口不兼容：
