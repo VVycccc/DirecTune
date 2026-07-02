@@ -1,79 +1,205 @@
 # DirecTune
 
-从 PyTorch 参考实现自动生成并优化 Triton GPU 内核的三阶段流水线：**Fuser → Generator → Search**。
+DirecTune is a research prototype for generating and optimizing Triton GPU kernels from PyTorch reference implementations. The current code path is a unified single-path pipeline:
 
-> 本文件是面向读者的项目概述。完整架构、实现细节、代码行号见 [`CLAUDE.md`](./CLAUDE.md)。探索与实验记录见 [`work-log.md`](./work-log.md)。
+```text
+PyTorch reference / initial solution
+  → baseline profiling
+  → one seed Triton kernel generation
+  → DirecTune Search
+  → fastest verified candidate
+```
 
-## 流水线
+The core idea is to separate **getting a correct kernel** from **systematically optimizing an already-correct kernel**. The generator only needs to produce a valid seed; the search stage then improves it with verified incremental edits.
 
-| 阶段 | 作用 | 输入 → 输出 |
-|------|------|------------|
-| **Fuser** | LLM 分解 PyTorch `nn.Module` → 可融合子图（按形状去重） | PyTorch Model → 子图 JSON |
-| **Generator** | 多 worker 竞速生成 Triton 内核（vendor AKG 生成前端） | 子图 / 参考 → 验证通过的 Triton 内核 |
-| **Search** | 增量优化已有正确内核 | Triton 内核 → 更快的 Triton 内核 |
+> This README is the public-facing overview. Detailed implementation notes and experiment history live in [`CLAUDE.md`](./CLAUDE.md) and `/home/wangyichen/work-log.md`.
 
-Level 1（纯算子，无 `nn.Module`）跳过 Fuser，直接 Generator → Search；Level 2+（含 `nn.Module` 权重）走完整三阶段。
+## Current pipeline
 
-## Search 阶段（v5 统一编辑 agent）
+| Stage | Purpose | Notes |
+|---|---|---|
+| **Baseline profiling** | Measure the PyTorch/reference implementation and optionally collect NCU metrics | Produces the latency/profile used by search prompts. |
+| **Seed generation** | Generate one verified Triton seed kernel | Level 1 can use DirecTune's v3 generator; Level 2+ uses the vendored AKG frontend with a weight-loading shim. |
+| **Search** | Optimize the verified seed | Default path is the v5 `unified_editor`; the v4 classic planner/executor/summarizer path is still available for ablation. |
 
-Search 是流水线的优化阶段，对 Generator 产出的**已验证正确**的 Triton 内核做增量性能优化。
+Older Fuser/Dispatch/Compose and episodic outer-loop paths have been retired from the main flow. Search now starts from a single verified seed and directly calls `run_search_episode()`.
 
-### 设计动机（v4 → v5）
+## Search stage
 
-v4 用三角色 beam search（planner → executor → summarizer），三个问题：
+Search is the main DirecTune contribution. It takes a verified Triton kernel and repeatedly proposes small changes, validates them, and carries forward the fastest correct candidates.
 
-1. **交接损耗**：planner 产自然语言方案 → executor 按方案改代码，弱模型在交接中改错
-2. **skill 注入失衡**：planner 无 skill / executor 全量塞 72KB（注意力稀释）
-3. **全量重写改坏**：executor 失败时全量重写，改坏原本对的代码
+### Default mode: unified editor
 
-v5 重构为单 agent `unified_editor`：一次推理内分析瓶颈 + 产增量 patch，消除交接；动态选 skill；增量优先、改不动才回退全量重写。`search_mode: classic` 保留 v4 三角色路径供消融。
+The default search mode is:
 
-### 增量编辑
+```yaml
+search_mode: unified
+direction_organized_frontier: false
+```
 
-"增量修改"是 **search/replace block**（不是 diff）：LLM 输出"把这段旧代码换成这段新代码"，系统在 baseline 上做字符串替换。baseline 已验证正确，未指出的部分不动 → 降低改坏风险。
+In this mode, one LLM agent (`unified_editor`) handles both planning and editing:
 
-- `breadth` 个 patch **并行采样**（温度 0.7 求多样性）、**串行验证**（GPU/CUDA 不并发安全）
-- patch 匹配失败或验证不过 → 回退全量重写（切另一套 prompt 产完整代码）
-- champion 只升不降：改错被验证关卡拦下，baseline 不受影响
+```text
+current candidate kernel
+  + latency / hardware profile
+  + short-term search experience
+  + relevant Triton skills
+  → LLM proposes search/replace modifications
+  → patch is applied to the verified kernel
+  → anti-PyTorch check, compile, correctness check, benchmark
+  → successful candidates enter beam selection
+```
 
-增量编辑保证的是"**不退化**"（baseline 兜底 + 验证关卡 + 缩小改动表面积），不是"一定改对"。正确率由共享验证关卡（anti-PyTorch → 编译 → 精度 → 基准测试）和 champion 兜底共同保证。
+This replaces the older v4 `planner → executor → summarizer` handoff. The goal is to reduce natural-language handoff loss and avoid full-file rewrites unless they are needed as a fallback.
 
-### 动态 skill 检索
+### Incremental editing and safety
 
-按算子类型（op_type）从 13 个 Triton skill 里选相关的注入 prompt（72KB → ~20KB），替代全量静态加载。op_type=matmul 时过滤掉 attention/elementwise/reduce 的专属指南，13 → 10。检索机制复用 AKG 的 `OperatorSkillCatalog`。
+The LLM usually returns search/replace blocks rather than a full rewritten file. DirecTune applies them with a multi-level matcher:
 
-### 与 AKG 的关系
+1. exact match,
+2. trimmed-line match,
+3. whitespace-normalized match,
+4. fuzzy match with confidence checks.
 
-| 阶段 | 复用 AKG 程度 |
-|------|--------------|
-| Generator | 全量 vendor AKG 生成前端（Coder / Conductor / Verifier / Skill 系统），直接 import |
-| Search | 只复用两样：① skill 知识 + 检索（直接 import AKG）② 增量编辑算法（从 AKG `diff_utils.py` 移植，已脱离 AKG）；prompt + NCU 反馈 + 经验环自己写 |
+Every edited kernel goes through the same validation gate:
 
-Search 之所以不能全搬 AKG：要对接 DirecTune 自己的 NCU 硬件反馈、episode 跨轮经验、RTX 3090 目标硬件——这些 AKG 没有。
+```text
+anti-PyTorch scan → compile → numerical correctness → latency benchmark → optional NCU metrics
+```
 
-## 快速开始
+If incremental editing fails, DirecTune can fall back to a full rewrite for a bounded number of attempts. If all attempts fail, the original candidate is kept. This gives the search a **best-so-far / no-regression** property: a bad patch should not replace the current best verified kernel.
+
+### Direction-organized frontier
+
+DirecTune also has an opt-in direction mode:
+
+```yaml
+direction_organized_frontier: true
+direction_max_width: 3
+direction_free_explore: true
+```
+
+This mode addresses a common beam-search failure mode: multiple LLM samples often explore the same kind of change, such as only tuning block sizes. Direction mode makes the search budget cover distinct expert optimization ideas.
+
+The current direction set is:
+
+| Direction | Meaning |
+|---|---|
+| `tile_config` | Tile size, block shape, `num_warps`, `num_stages` |
+| `precision_tc` | Precision choices and Tensor Core usage, e.g. TF32 / fp16 paths |
+| `mem_layout` | Memory layout, coalescing, cache behavior, load/store patterns |
+| `fusion` | Avoid intermediate tensors by fusing adjacent operations |
+| `algo_equiv` | Algebraic or algorithmic equivalence that computes less work |
+
+When direction mode is enabled:
+
+1. A direction classifier runs once per search episode and selects applicable directions for the current operator.
+2. For each applicable direction, `unified_editor` sends a direction-specific prompt asking the LLM to focus on that optimization idea.
+3. Each direction branch receives a label such as `dir_2_precision_tc` or `dir_5_algo_equiv`.
+4. Candidate selection keeps the fastest valid candidate per direction, then truncates by direction priority instead of letting one short-term-fast direction occupy the whole beam.
+5. An optional `free_explore` branch remains unconstrained as a fallback.
+
+This turns `breadth` from "try several random patches" into "try several semantically different optimization moves".
+
+### Direction statistics
+
+`direction_store.py` records per-operator direction outcomes:
+
+- patches sampled,
+- patches that passed validation,
+- candidates that survived selection,
+- best speedup versus the seed,
+- number of runs sampled.
+
+This is currently a persistence and logging layer only. It does **not** yet change search decisions. The intended next step is to use these empirical statistics to calibrate future direction priorities.
+
+### Classic mode
+
+The earlier v4-style mode is still available:
+
+```yaml
+search_mode: classic
+```
+
+It uses:
+
+```text
+planner → executor → summarizer
+```
+
+- planner proposes natural-language optimization plans,
+- executor generates full Triton implementations,
+- summarizer extracts experience from slow/fast candidate pairs,
+- beam selection keeps the fastest valid candidates.
+
+This path is mainly useful for ablations and comparisons with the v5 unified editor.
+
+## Quick start
 
 ```bash
 conda activate forge
 cd /home/wangyichen/DirecTune
 
-# Level 1 单题优化
-python main.py --config config.yaml \
-    --problem problems/kb_level1/01_square_matrix_multiplication.json \
-    --initial problems/kb_level1/01_square_matrix_multiplication_initial.py \
-    --rounds 3 --breadth 2 --num-samples 1
-
-# Episodic 外循环（跨 episode 持久化经验 + champion）
-python optimize_loop.py --config config.yaml --rounds 20 --episode-span 4
+CUDA_VISIBLE_DEVICES=0 python main.py --config config.yaml \
+  --problem problems/kb_level1/01_square_matrix_multiplication.json \
+  --initial problems/kb_level1/01_square_matrix_multiplication_initial.py \
+  --rounds 3 --breadth 2 --num-samples 1
 ```
 
-API 配置在 `config.yaml`。GPU 约束：默认只用 RTX 3090（`CUDA_VISIBLE_DEVICES=0`）。
+Direction-organized search can be run with a config that enables `direction_organized_frontier`, for example `config_direction.yaml` if present:
 
-## 数据集
+```bash
+CUDA_VISIBLE_DEVICES=0 python main.py --config config_direction.yaml \
+  --problem problems/kb_level2/14_Gemm_Divide_Sum_Scaling.json \
+  --initial problems/kb_level2/14_Gemm_Divide_Sum_Scaling_initial.py \
+  --rounds 3 --breadth 2 --num-samples 1
+```
 
-KernelBench：Level 1（100 题纯算子）/ Level 2（100 题融合算子，含 `nn.Module` 权重）/ Level 3（50 题完整模型）。`problems/kb_level{1,2,3}/`。
+GPU profiling note: NCU collection uses passwordless `sudo ncu` on this machine. When profiling with NCU, use the absolute Python interpreter path because `sudo` changes `PATH`.
 
-## 文档
+## Configuration highlights
 
-- [`CLAUDE.md`](./CLAUDE.md) — 完整架构 + Search 阶段实现细节（增量编辑执行流程、CodeMatcher 4 级匹配、共享验证关卡、全量回退、动态 skill 检索、AKG 归属、正确率保证机制）、模块职责、设计决策
-- [`work-log.md`](./work-log.md) — 按日期记录的探索方向、设计决策、实验结果、v4→v5 重构思路
+| Key | Purpose |
+|---|---|
+| `search_mode` | `unified` by default; set to `classic` for the v4-style three-agent path. |
+| `rounds` / `iters` | Number of search iterations. |
+| `breadth` | Number of patch samples in legacy unified mode; in direction mode, direction branches replace ordinary same-prompt sampling. |
+| `num_samples` | Number of executor samples per plan in classic mode. |
+| `topk_candidates` | Beam width for ordinary latency-based selection. |
+| `unified_fail_threshold` | Maximum full-rewrite fallback attempts after an incremental edit fails. |
+| `direction_organized_frontier` | Enables direction-specific prompting and direction-aware frontier selection. |
+| `direction_max_width` | Maximum number of real direction branches carried forward. |
+| `direction_free_explore` | Adds an unconstrained exploration branch in direction mode. |
+| `direction_stats_path` | Path for persisted direction outcome statistics. |
+
+## Dataset
+
+DirecTune uses KernelBench-style tasks:
+
+- `problems/kb_level1/`: single operators without weights,
+- `problems/kb_level2/`: fused operators with `nn.Module` weights,
+- `problems/kb_level3/`: larger model fragments.
+
+Each task provides a PyTorch reference, input shapes, and expected output behavior. Generated kernels are rejected unless they compile and match the reference within the configured tolerance.
+
+## Repository map
+
+| File / directory | Role |
+|---|---|
+| `main.py` | Unified entry point and `run_search_episode()` loop. |
+| `generator.py` | Seed kernel generation, including the vendored AKG frontend path. |
+| `agents.py` | Unified editor, classic planner/executor/summarizer, direction classifier, validation glue. |
+| `search.py` | Beam candidate selection, including direction-aware selection. |
+| `direction_store.py` | Persistent direction outcome statistics. |
+| `triton_backend.py` | Compilation, validation, benchmarking, and anti-PyTorch checks. |
+| `hardware_profiler.py` | NCU metric collection and parsing. |
+| `akg_frontend/` | Vendored AKG agent frontend used by the generator and skill system. |
+| `prompts/` | Prompt templates. |
+| `skills/` | Triton optimization skill material. |
+| `problems/` | KernelBench problem definitions and frozen weights. |
+
+## Documentation
+
+- [`CLAUDE.md`](./CLAUDE.md): detailed architecture notes, implementation details, and current limitations.
+- [`EXPERIMENT_REPORT.md`](./EXPERIMENT_REPORT.md): earlier Level 1 / Level 2 experimental summary.
+- `/home/wangyichen/work-log.md`: chronological development notes and experiment logs.
