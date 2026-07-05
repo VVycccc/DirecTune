@@ -3,8 +3,18 @@ __pycache__/
 *.pyc
 *.pt
 
+# Persistence layer (cross-run accumulated direction stats, TODO-1)
+direction_stats.json
+
+# Local LLM/API configs (may contain API keys)
+config*.yaml
+!config*.example.yaml
+.env
+.env.*
+
 # AKG frontend config (contains API keys)
 .akg/settings.json
+akg_frontend/akg_agents/op/autoresearch/agent/api_config.yaml
 
 # AKG runtime logs
 akg_agents_logs/

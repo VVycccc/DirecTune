@@ -1,0 +1,69 @@
+# DirecTune example configuration.
+# Copy to config.yaml or config_direction.yaml and fill in your own API credentials.
+
+# Search hyperparameters
+rounds: 3
+breadth: 2
+num_samples: 1
+topk_candidates: 2
+exp_n: 16
+topk: 8
+max_threshold: 1.04
+min_threshold: 1.15
+
+# Model configuration. Do not commit real API keys.
+model:
+  url: "https://your-api-endpoint/v1"
+  model: "your-model-name"
+  api_key: "YOUR_API_KEY"
+
+# Optional stage-specific overrides. If omitted, `model` is used.
+model_frontend:
+  url: "https://your-api-endpoint/v1"
+  model: "your-model-name"
+  api_key: "YOUR_API_KEY"
+
+model_backend:
+  url: "https://your-api-endpoint/v1"
+  model: "your-model-name"
+  api_key: "YOUR_API_KEY"
+
+model_fast:
+  url: "https://your-api-endpoint/v1"
+  model: "your-model-name"
+  api_key: "YOUR_API_KEY"
+
+# Paths
+problem: "problems/kb_level1/01_square_matrix_multiplication.json"
+initial_solution: "problems/kb_level1/01_square_matrix_multiplication_initial.py"
+prompt_dir: "prompts"
+output_dir: "output"
+
+# Generator
+gen_mode: "akg"          # akg | v1 | v2 | v3 | v4
+gen_workers: 1
+gen_refinement_rounds: 2
+gen_temperature: 0.7
+rag_store_path: "output/rag_store.json"
+enable_code_checker: true
+
+timeout_seconds: 300
+
+# Hardware profiler
+hw_profiler:
+  backend: "noop"        # noop | ncu
+  repeat: 100
+  ncu_python: "/absolute/path/to/python"
+
+# Search mode
+search_mode: "unified"   # unified | classic
+unified_fail_threshold: 1
+unified_temperature: 0.7
+search_time_budget: 1500
+
+# Direction-organized frontier
+direction_organized_frontier: false
+direction_max_width: 3
+direction_free_explore: true
+direction_classifier_temp: 0.3
+direction_stats_path: "direction_stats.json"
